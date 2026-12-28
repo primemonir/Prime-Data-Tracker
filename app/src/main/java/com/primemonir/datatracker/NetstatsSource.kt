@@ -34,41 +34,43 @@ object NetstatsSource {
         }
     }
 
+    /** V4: failure আর zero আলাদা — FieldResult status সহ। */
     private fun deviceWindow(
         nsm: NetworkStatsManager, type: Int, startMs: Long, endMs: Long
-    ): LongArray? {
-        if (endMs <= startMs) return longArrayOf(0, 0)
+    ): FieldResult {
+        if (endMs <= startMs) return FieldResult(0, 0, QueryStatus.EMPTY_WINDOW)
         return try {
             val bucket = nsm.querySummaryForDevice(type, null, startMs, endMs)
-            longArrayOf(max(bucket.rxBytes, 0), max(bucket.txBytes, 0))
+            FieldResult(max(bucket.rxBytes, 0), max(bucket.txBytes, 0), QueryStatus.OK)
         } catch (e: Exception) {
-            null
+            FieldResult(0, 0, QueryStatus.FAILED)
         }
     }
 
     private fun appsWindow(
         ctx: Context, nsm: NetworkStatsManager, type: Int, startMs: Long, endMs: Long
-    ): List<AppUsage> {
-        if (endMs <= startMs) return emptyList()
+    ): AppsResult {
+        if (endMs <= startMs) return AppsResult.Ok(emptyList())
         val byUid = HashMap<Int, LongArray>()
+        var stats: NetworkStats? = null
         try {
-            val stats: NetworkStats = nsm.querySummary(type, null, startMs, endMs)
+            stats = nsm.querySummary(type, null, startMs, endMs)
             val bucket = NetworkStats.Bucket()
             while (stats.hasNextBucket()) {
                 stats.getNextBucket(bucket)
-                // একই UID state/metered/roaming ভাগে একাধিক bucket — সব যোগ
                 val a = byUid.getOrPut(bucket.uid) { LongArray(2) }
                 a[0] += max(bucket.rxBytes, 0)
                 a[1] += max(bucket.txBytes, 0)
             }
-            stats.close()
         } catch (e: Exception) {
-            return emptyList()
+            return AppsResult.Failed(e.javaClass.simpleName)
+        } finally {
+            try { stats?.close() } catch (_: Exception) { }
         }
-        return byUid.entries.map { (uid, arr) ->
+        return AppsResult.Ok(byUid.entries.map { (uid, arr) ->
             val (pkg, name) = Engine.appName(uid, Store.uidToPkg(ctx), Store.pkgToName(ctx))
             AppUsage(uid, pkg, name, arr[0], arr[1])
-        }.filter { it.total > 0 }.sortedByDescending { it.total }
+        }.filter { it.total > 0 }.sortedByDescending { it.total })
     }
 
     /**
@@ -94,6 +96,7 @@ object NetstatsSource {
         var bucketCount = 0
 
         val rawDays = mutableListOf<RawDay>()
+        val failures = mutableListOf<QueryFailure>()
         val dateList = days?.sorted() ?: run {
             val all = mutableListOf<LocalDate>()
             var dd = startDate
@@ -114,6 +117,7 @@ object NetstatsSource {
             val mob = deviceWindow(nsm, ConnectivityManager.TYPE_MOBILE, mobStart, mobEnd)
             val wifi = deviceWindow(nsm, ConnectivityManager.TYPE_WIFI, wifiStart, wifiEnd)
             bucketCount += 2
+            var hourlyFailed = false
             val hourly = if (d == today) {
                 (0 until 24).map { h ->
                     val hStart = d.atTime(h, 0).atZone(zone).toInstant().toEpochMilli()
@@ -123,17 +127,28 @@ object NetstatsSource {
                         max(hStart, cfg.startMs), min(hEnd, min(nowMs, cfg.expiryMs))
                     )
                     bucketCount++
-                    if (w == null) 0L else w[0] + w[1]
+                    if (w.status == QueryStatus.FAILED) { hourlyFailed = true; 0L } else w.total
                 }
             } else null
-            val hasData = (mob != null && mob[0] + mob[1] > 0) ||
-                (wifi != null && wifi[0] + wifi[1] > 0) || d == today
+            if (mob.status == QueryStatus.FAILED) failures += QueryFailure("mobile:$d", "FAILED")
+            if (wifi.status == QueryStatus.FAILED) failures += QueryFailure("wifi:$d", "FAILED")
+            if (hourlyFailed) failures += QueryFailure("hourly:$d", "FAILED")
+            // hasData derived: mobile সফল হলেই; আজ বলে জোর করে true নয়।
+            // সফল query-তে 0 = সত্যিকারের 0 (আগের nonzero-শর্ত poisoning করত)
+            val hasData = mob.known
             rawDays += RawDay(
                 date = d,
-                mobRx = mob?.get(0) ?: 0, mobTx = mob?.get(1) ?: 0,
-                wifiRx = wifi?.get(0) ?: 0, wifiTx = wifi?.get(1) ?: 0,
-                hourlyMobile = hourly,
-                hasData = hasData
+                mobRx = mob.rx, mobTx = mob.tx,
+                wifiRx = wifi.rx, wifiTx = wifi.tx,
+                hourlyMobile = if (hourlyFailed) null else hourly,
+                hasData = hasData,
+                mobileStatus = mob.status,
+                wifiStatus = wifi.status,
+                hourlyStatus = when {
+                    d != today -> QueryStatus.NOT_QUERIED
+                    hourlyFailed -> QueryStatus.FAILED
+                    else -> QueryStatus.OK
+                }
             )
         }
 
@@ -142,22 +157,32 @@ object NetstatsSource {
         val devWifi = deviceWindow(nsm, ConnectivityManager.TYPE_WIFI, cfg.startMs, nowMs)
         val todayStart = today.atStartOfDay(zone).toInstant().toEpochMilli()
 
+        val apM = appsWindow(ctx, nsm, ConnectivityManager.TYPE_MOBILE, cfg.startMs, packEnd)
+        val apW = appsWindow(ctx, nsm, ConnectivityManager.TYPE_WIFI, cfg.startMs, nowMs)
+        val atM = appsWindow(ctx, nsm, ConnectivityManager.TYPE_MOBILE, max(todayStart, cfg.startMs), packEnd)
+        val atW = appsWindow(ctx, nsm, ConnectivityManager.TYPE_WIFI, max(todayStart, cfg.startMs), nowMs)
+        fun appsOf(r: AppsResult) = (r as? AppsResult.Ok)?.apps ?: emptyList()
+        listOf("appsPackMobile" to apM, "appsPackWifi" to apW, "appsTodayMobile" to atM, "appsTodayWifi" to atW)
+            .forEach { (name, r) -> if (r is AppsResult.Failed) failures += QueryFailure(name, r.kind) }
+        if (devMob.status == QueryStatus.FAILED) failures += QueryFailure("deviceTotalMobile", "FAILED")
+        if (devWifi.status == QueryStatus.FAILED) failures += QueryFailure("deviceTotalWifi", "FAILED")
         return RawCollect(
             source = "NETSTATS",
             days = rawDays,
-            deviceTotalMobile = devMob?.let { it[0] + it[1] },
-            deviceTotalWifi = devWifi?.let { it[0] + it[1] },
-            appsPackMobile = appsWindow(ctx, nsm, ConnectivityManager.TYPE_MOBILE, cfg.startMs, packEnd),
-            appsPackWifi = appsWindow(ctx, nsm, ConnectivityManager.TYPE_WIFI, cfg.startMs, nowMs),
-            appsTodayMobile = appsWindow(
-                ctx, nsm, ConnectivityManager.TYPE_MOBILE,
-                max(todayStart, cfg.startMs), packEnd
-            ),
-            appsTodayWifi = appsWindow(
-                ctx, nsm, ConnectivityManager.TYPE_WIFI,
-                max(todayStart, cfg.startMs), nowMs
-            ),
-            bucketCount = bucketCount
+            deviceTotalMobile = if (devMob.known) devMob.total else null,
+            deviceTotalWifi = if (devWifi.known) devWifi.total else null,
+            appsPackMobile = appsOf(apM),
+            appsPackWifi = appsOf(apW),
+            appsTodayMobile = appsOf(atM),
+            appsTodayWifi = appsOf(atW),
+            bucketCount = bucketCount,
+            appsPackMobileResult = apM,
+            appsPackWifiResult = apW,
+            appsTodayMobileResult = atM,
+            appsTodayWifiResult = atW,
+            failures = failures,
+            deviceTotalMobileStatus = devMob.status,
+            deviceTotalWifiStatus = devWifi.status
         )
     }
 }

@@ -1,5 +1,6 @@
 package com.primemonir.datatracker
 
+import java.time.Instant
 import java.time.LocalDate
 
 /**
@@ -67,7 +68,7 @@ object Export {
         val days = ledger.days.toSortedMap().values.joinToString(",", "[", "]") { r ->
             "{\"date\":${jsonStr(r.date.toString())},\"mobileRx\":${r.mobRx},\"mobileTx\":${r.mobTx}," +
                 "\"wifiRx\":${r.wifiRx},\"wifiTx\":${r.wifiTx},\"source\":${jsonStr(r.source)}," +
-                "\"complete\":${r.complete},\"hasData\":${r.hasData}," +
+                "\"complete\":${r.complete},\"hasData\":${r.hasData},\"updatedAtMs\":${r.updatedAtMs}," +
                 "\"hourlyMobile\":[${r.hourlyMobile.joinToString(",")}]}"
         }
         val adjs = ledger.adjustments.joinToString(",", "[", "]") { a ->
@@ -75,9 +76,10 @@ object Export {
                 "\"bytes\":${a.bytes},\"kind\":${jsonStr(a.kind)},\"note\":${jsonStr(a.note)}}"
         }
         return "{" +
-            "\"schema\":3,\"app\":\"PrimeDataTracker\",\"exportedAtMs\":$exportedAtMs," +
+            "\"schema\":4,\"app\":\"PrimeDataTracker\",\"exportedAtMs\":$exportedAtMs," +
             "\"timezone\":\"Asia/Dhaka\"," +
-            "\"pack\":{\"packId\":${jsonStr(cfg.packId)},\"name\":${jsonStr(cfg.packName)}," +
+            "\"quality\":{\"lastQuality\":${jsonStr(ledger.lastQuality.name)},\"qualityAtMs\":${ledger.qualityAtMs},\"lastReconcileMs\":${ledger.lastReconcileMs}}," +
+            "\"pack\":{\"packId\":${jsonStr(cfg.packId)},\"packUuid\":${jsonStr(cfg.packUuid)},\"legacyPackId\":${jsonStr(cfg.legacyPackId)},\"name\":${jsonStr(cfg.packName)}," +
             "\"limitGb\":${cfg.limitGb},\"warnGb\":${cfg.warnGb},\"dangerGb\":${cfg.dangerGb}," +
             "\"price\":${cfg.price},\"startMs\":${cfg.startMs},\"expiryMs\":${cfg.expiryMs}}," +
             "\"days\":$days," +
@@ -89,105 +91,249 @@ object Export {
             "\"adjustments\":$adjs}"
     }
 
-    data class ImportData(val cfg: PackConfig, val ledger: Ledger)
+    data class ImportData(val cfg: PackConfig, val ledger: Ledger, val warnings: List<String> = emptyList())
 
+    private val MAX_IMPORT_BYTES = 5_000_000
+    private val ADJ_KINDS = setOf("BACKFILL", "MANUAL", "MIGRATION")
+
+    /**
+     * V4 import: পূর্ণ schema/range validation। একটাও গুরুতর fail হলে
+     * পুরো import reject + কারণের তালিকা। Integer field-এ fraction/
+     * exponent/Infinity reject (1e999 → Long.MAX_VALUE নীরব নয়)।
+     */
     fun parseJson(text: String): Result<ImportData> = try {
+        if (text.toByteArray(Charsets.UTF_8).size > MAX_IMPORT_BYTES)
+            throw IllegalArgumentException("Backup file অনেক বড় (সর্বোচ্চ ৫ MB)")
         val root = JsonParser(text).parse() as? Map<*, *>
             ?: throw IllegalArgumentException("JSON root object নয়")
+        val errors = mutableListOf<String>()
+        val warnings = mutableListOf<String>()
         if ((root["app"] as? String) != "PrimeDataTracker")
-            throw IllegalArgumentException("এটা Prime Data Tracker-এর backup নয়")
+            errors += "এটা Prime Data Tracker-এর backup নয়"
+        val schema = (root["schema"] as? Number)?.toDouble()
+        when {
+            schema == null -> errors += "schema নেই"
+            schema > 4 -> errors += "নতুন version-এর backup (schema ${schema.toInt()}) — আগে app update করো"
+            schema < 3 -> errors += "অনেক পুরনো backup schema"
+        }
+        val tz = root["timezone"] as? String
+        if (tz != null && tz != "Asia/Dhaka") warnings += "Backup-এর timezone $tz — দিনের হিসাব Asia/Dhaka ধরে পড়া হয়েছে"
         val pack = root["pack"] as? Map<*, *> ?: throw IllegalArgumentException("pack নেই")
-        fun num(m: Map<*, *>, k: String): Double =
-            (m[k] as? Number)?.toDouble() ?: throw IllegalArgumentException("$k নেই")
+        fun num(m: Map<*, *>, k: String): Double {
+            val v = (m[k] as? Number)?.toDouble() ?: throw IllegalArgumentException("$k নেই")
+            if (!v.isFinite()) throw IllegalArgumentException("$k অসীম/অবৈধ")
+            return v
+        }
+        fun longField(m: Map<*, *>, k: String): Long {
+            val v = num(m, k)
+            if (v != kotlin.math.floor(v) || v > 9.0e15 || v < -9.0e15)
+                throw IllegalArgumentException("$k পূর্ণসংখ্যা নয়")
+            return v.toLong()
+        }
         val cfg = PackConfig(
             packName = pack["name"] as? String ?: "Robi Pack",
             limitGb = num(pack, "limitGb"),
             warnGb = num(pack, "warnGb"),
             dangerGb = num(pack, "dangerGb"),
             price = num(pack, "price"),
-            startMs = num(pack, "startMs").toLong(),
-            expiryMs = num(pack, "expiryMs").toLong()
+            startMs = longField(pack, "startMs"),
+            expiryMs = longField(pack, "expiryMs"),
+            packUuid = pack["packUuid"] as? String ?: ""
         )
+        if (!cfg.isValid()) errors += "Pack-এর মান অবৈধ (limit/expiry/দাম যাচাই করো)"
+        val year2020 = 1577836800000L; val year2100 = 4102444800000L
+        if (cfg.startMs !in year2020..year2100 || cfg.expiryMs !in year2020..year2100)
+            errors += "Pack-এর তারিখ যুক্তিসংগত range-এর বাইরে"
+        val startDate = Instant.ofEpochMilli(cfg.startMs).atZone(DHAKA).toLocalDate()
+        val expiryDate = Instant.ofEpochMilli(cfg.expiryMs).atZone(DHAKA).toLocalDate()
+        val byteCap = maxOf(cfg.limitBytesL * 10, 10_000_000_000L)
+
+        val dayList = root["days"] as? List<*> ?: emptyList<Any>()
+        if (dayList.size > 400) errors += "দিনের সংখ্যা অনেক বেশি"
         val days = mutableMapOf<LocalDate, DayRecord>()
-        for (item in (root["days"] as? List<*> ?: emptyList<Any>())) {
-            val m = item as? Map<*, *> ?: continue
-            val date = LocalDate.parse(m["date"] as String)
-            val hourly = (m["hourlyMobile"] as? List<*>)
-                ?.mapNotNull { (it as? Number)?.toLong() } ?: emptyList()
-            days[date] = DayRecord(
-                date = date,
-                mobRx = num(m, "mobileRx").toLong(), mobTx = num(m, "mobileTx").toLong(),
-                wifiRx = num(m, "wifiRx").toLong(), wifiTx = num(m, "wifiTx").toLong(),
+        for (item in dayList) {
+            val m = item as? Map<*, *> ?: run { errors += "দিনের record অবৈধ"; continue }
+            val dateStr = m["date"] as? String ?: run { errors += "দিনের তারিখ নেই"; continue }
+            val date = try { LocalDate.parse(dateStr) } catch (_: Exception) {
+                errors += "তারিখ অবৈধ: $dateStr"; continue
+            }
+            if (date.isBefore(startDate) || date.isAfter(expiryDate.plusDays(1))) {
+                errors += "তারিখ pack range-এর বাইরে: $date"; continue
+            }
+            val mobRx = longField(m, "mobileRx"); val mobTx = longField(m, "mobileTx")
+            val wifiRx = longField(m, "wifiRx"); val wifiTx = longField(m, "wifiTx")
+            if (listOf(mobRx, mobTx, wifiRx, wifiTx).any { it < 0 || it > byteCap }) {
+                errors += "$date: byte মান অবৈধ"; continue
+            }
+            val hourlyRaw = (m["hourlyMobile"] as? List<*>)?.map {
+                val v = (it as? Number)?.toDouble()
+                if (v == null || !v.isFinite() || v != kotlin.math.floor(v) || v < 0) -1L else v.toLong()
+            } ?: emptyList()
+            var hourly = if (hourlyRaw.size == 24 && hourlyRaw.all { it >= 0 }) hourlyRaw else {
+                if (hourlyRaw.isNotEmpty()) warnings += "$date: hourly হিসাব অবৈধ — বাদ দেওয়া হয়েছে"
+                List(24) { 0L }
+            }
+            if (hourly.sum() > mobRx + mobTx + maxOf(5_000_000L, (mobRx + mobTx) / 50)) {
+                warnings += "$date: hourly যোগফল দিনের মোটের বেশি — hourly বাদ"
+                hourly = List(24) { 0L }
+            }
+            val rec = DayRecord(
+                date = date, mobRx = mobRx, mobTx = mobTx, wifiRx = wifiRx, wifiTx = wifiTx,
                 source = m["source"] as? String ?: "IMPORT",
                 complete = m["complete"] as? Boolean ?: false,
                 hasData = m["hasData"] as? Boolean ?: true,
-                hourlyMobile = if (hourly.size == 24) hourly else List(24) { 0L }
+                updatedAtMs = (m["updatedAtMs"] as? Number)?.toLong() ?: 0L,
+                hourlyMobile = hourly
             )
+            val old = days[date]
+            days[date] = if (old == null) rec else mergeDayMax(old, rec) // duplicate = MAX, overwrite নয়
         }
-        fun apps(key: String): List<AppUsage> =
-            ((root[key] as? List<*>) ?: emptyList<Any>()).mapNotNull { item ->
-                val m = item as? Map<*, *> ?: return@mapNotNull null
-                AppUsage(
-                    uid = num(m, "uid").toInt(),
-                    pkg = m["pkg"] as? String ?: "",
-                    name = m["name"] as? String ?: "",
-                    rx = num(m, "rx").toLong(), tx = num(m, "tx").toLong()
-                )
+        fun apps(key: String): List<AppUsage> {
+            val list = (root[key] as? List<*>) ?: return emptyList()
+            if (list.size > 2000) { errors += "$key: app সংখ্যা অনেক বেশি"; return emptyList() }
+            val byUid = HashMap<Int, AppUsage>()
+            for (item in list) {
+                val m = item as? Map<*, *> ?: continue
+                val uid = longField(m, "uid").toInt()
+                val rx = longField(m, "rx"); val tx = longField(m, "tx")
+                if (uid < -100 || rx < 0 || tx < 0 || rx > byteCap || tx > byteCap) {
+                    errors += "$key: app হিসাব অবৈধ (uid $uid)"; continue
+                }
+                val a = AppUsage(uid, m["pkg"] as? String ?: "", m["name"] as? String ?: "", rx, tx)
+                val o = byUid[uid]
+                byUid[uid] = if (o == null) a else o.copy(rx = maxOf(o.rx, rx), tx = maxOf(o.tx, tx))
             }
-        val adjs = ((root["adjustments"] as? List<*>) ?: emptyList<Any>()).mapNotNull { item ->
-            val m = item as? Map<*, *> ?: return@mapNotNull null
-            Adjustment(
-                id = m["id"] as? String ?: "import-${num(m, "bytes").toLong()}",
-                date = LocalDate.parse(m["date"] as String),
-                bytes = num(m, "bytes").toLong(),
-                kind = m["kind"] as? String ?: "MANUAL",
-                note = m["note"] as? String ?: ""
-            )
+            return byUid.values.filter { it.total > 0 }.sortedByDescending { it.total }
         }
+        val adjList = (root["adjustments"] as? List<*>) ?: emptyList<Any>()
+        if (adjList.size > 500) errors += "Adjustment সংখ্যা অনেক বেশি"
+        val adjById = LinkedHashMap<String, Adjustment>()
+        for (item in adjList) {
+            val m = item as? Map<*, *> ?: continue
+            val id = (m["id"] as? String)?.takeIf { it.isNotEmpty() }
+                ?: run { errors += "Adjustment id নেই"; continue }
+            val kind = m["kind"] as? String ?: "MANUAL"
+            if (kind !in ADJ_KINDS) { errors += "Adjustment kind অবৈধ: $kind"; continue }
+            val bytes = longField(m, "bytes")
+            if (kotlin.math.abs(bytes) > byteCap) { errors += "Adjustment পরিমাণ অবৈধ"; continue }
+            val date = try { LocalDate.parse(m["date"] as? String ?: "") } catch (_: Exception) {
+                errors += "Adjustment তারিখ অবৈধ"; continue
+            }
+            val adj = Adjustment(id, date, bytes, kind, m["note"] as? String ?: "")
+            val o = adjById[id]
+            adjById[id] = if (o == null || bytes > o.bytes) adj else o
+        }
+        if (errors.isNotEmpty()) throw IllegalArgumentException(errors.joinToString("\n"))
+        val q = root["quality"] as? Map<*, *>
+        val quality = try { DataQuality.valueOf(q?.get("lastQuality") as? String ?: "OK") }
+            catch (_: Exception) { DataQuality.PARTIAL_HISTORY }
         Result.success(
             ImportData(
                 cfg,
                 Ledger(
                     packId = cfg.packId,
                     days = days,
-                    adjustments = adjs,
+                    adjustments = adjById.values.toList(),
                     appsPackMobile = apps("appsPackMobile"),
                     appsPackWifi = apps("appsPackWifi"),
                     appsTodayMobile = apps("appsTodayMobile"),
                     appsTodayWifi = apps("appsTodayWifi"),
                     appsTodayDate = (root["appsTodayDate"] as? String)
-                        ?.let { LocalDate.parse(it) },
-                    cfgSnapshot = cfg
-                )
+                        ?.let { try { LocalDate.parse(it) } catch (_: Exception) { null } },
+                    cfgSnapshot = cfg,
+                    lastQuality = quality,
+                    legacyPackId = cfg.legacyPackId
+                ),
+                warnings
             )
         )
     } catch (e: Exception) {
         Result.failure(e)
     }
 
-    /** Import merge: হিসাব কমানো যাবে না — দিন অনুযায়ী বড়টা (MAX-merge) */
-    fun mergeImport(current: Ledger, imported: Ledger): Ledger {
+    private fun mergeDayMax(old: DayRecord, rec: DayRecord): DayRecord {
+        val hourly = when {
+            rec.mobile > old.mobile -> rec.hourlyMobile
+            old.mobile > rec.mobile -> old.hourlyMobile
+            else -> {
+                val merged = old.hourlyMobile.mapIndexed { i, v ->
+                    maxOf(v, rec.hourlyMobile.getOrElse(i) { 0L })
+                }.toMutableList()
+                var excess = merged.sum() - maxOf(old.mobile, rec.mobile)
+                if (excess > 0) {
+                    val idx = merged.indices.maxByOrNull { merged[it] } ?: 0
+                    merged[idx] = maxOf(0L, merged[idx] - excess)
+                }
+                merged
+            }
+        }
+        return old.copy(
+            mobRx = maxOf(old.mobRx, rec.mobRx), mobTx = maxOf(old.mobTx, rec.mobTx),
+            wifiRx = maxOf(old.wifiRx, rec.wifiRx), wifiTx = maxOf(old.wifiTx, rec.wifiTx),
+            // complete: দুই পক্ষই, অথবা complete পক্ষের মান >= অন্য পক্ষের
+            complete = (old.complete && rec.complete) ||
+                (old.complete && old.mobile >= rec.mobile) ||
+                (rec.complete && rec.mobile >= old.mobile),
+            hasData = old.hasData || rec.hasData,
+            updatedAtMs = maxOf(old.updatedAtMs, rec.updatedAtMs),
+            hourlyMobile = hourly
+        )
+    }
+
+    private fun worseQuality(a: DataQuality, b: DataQuality): DataQuality {
+        fun rank(q: DataQuality) = when (q) {
+            DataQuality.OK -> 0; DataQuality.PARTIAL_HISTORY -> 1
+            DataQuality.QUERY_FAILED -> 2; DataQuality.STALE_SOURCE -> 3
+            DataQuality.CLOCK_SKEW -> 4; DataQuality.NO_PERMISSION -> 5
+        }
+        return if (rank(a) >= rank(b)) a else b
+    }
+
+    /**
+     * Import merge: হিসাব কমানো যাবে না। Today snapshot-ও merge হয়
+     * (V4): দুই পক্ষ আজ হলে per-uid MAX, শুধু imported আজ হলে সেটাই,
+     * imported পুরনো হলে বাদ। @param today test-এর জন্য injectable।
+     */
+    fun mergeImport(current: Ledger, imported: Ledger, today: LocalDate = LocalDate.now(DHAKA)): Ledger {
         val days = current.days.toMutableMap()
         for ((date, rec) in imported.days) {
             val old = days[date]
-            days[date] = if (old == null) rec else old.copy(
-                mobRx = maxOf(old.mobRx, rec.mobRx),
-                mobTx = maxOf(old.mobTx, rec.mobTx),
-                wifiRx = maxOf(old.wifiRx, rec.wifiRx),
-                wifiTx = maxOf(old.wifiTx, rec.wifiTx),
-                complete = old.complete || rec.complete,
-                hasData = old.hasData || rec.hasData,
-                hourlyMobile = old.hourlyMobile.mapIndexed { i, v ->
-                    maxOf(v, rec.hourlyMobile.getOrElse(i) { 0L })
-                }
-            )
+            days[date] = if (old == null) rec else mergeDayMax(old, rec)
         }
-        val adjById = (current.adjustments + imported.adjustments).associateBy { it.id }
+        val adjById = LinkedHashMap<String, Adjustment>()
+        for (adj in current.adjustments + imported.adjustments) {
+            val o = adjById[adj.id]
+            // একই id-তে বড়টা থাকে; সমান হলে current-এর note
+            adjById[adj.id] = when {
+                o == null -> adj
+                adj.bytes > o.bytes -> adj
+                else -> o
+            }
+        }
+        val curToday = current.appsTodayDate == today
+        val impToday = imported.appsTodayDate == today
+        fun todayApps(cur: List<AppUsage>, imp: List<AppUsage>): List<AppUsage> = when {
+            curToday && impToday -> Engine.mergeAppsMax(cur, imp)
+            impToday -> imp
+            curToday -> cur
+            else -> emptyList()
+        }
+        val todayDate = when {
+            curToday || impToday -> today
+            else -> listOfNotNull(current.appsTodayDate, imported.appsTodayDate)
+                .filter { !it.isAfter(today) }.maxOrNull()
+        }
         return current.copy(
             days = days,
             adjustments = adjById.values.toList(),
             appsPackMobile = Engine.mergeAppsMax(current.appsPackMobile, imported.appsPackMobile),
-            appsPackWifi = Engine.mergeAppsMax(current.appsPackWifi, imported.appsPackWifi)
+            appsPackWifi = Engine.mergeAppsMax(current.appsPackWifi, imported.appsPackWifi),
+            appsTodayMobile = todayApps(current.appsTodayMobile, imported.appsTodayMobile),
+            appsTodayWifi = todayApps(current.appsTodayWifi, imported.appsTodayWifi),
+            appsTodayDate = todayDate,
+            lastQuality = worseQuality(current.lastQuality, imported.lastQuality),
+            lastCollectMs = maxOf(current.lastCollectMs, imported.lastCollectMs),
+            createdAtMs = listOf(current.createdAtMs, imported.createdAtMs).filter { it > 0 }.minOrNull() ?: 0L
         )
     }
 }
@@ -195,6 +341,7 @@ object Export {
 /** ছোট recursive-descent JSON parser (object/array/string/number/bool/null) */
 class JsonParser(private val text: String) {
     private var pos = 0
+    private var depth = 0
     fun parse(): Any? {
         val v = value()
         ws()
@@ -203,6 +350,10 @@ class JsonParser(private val text: String) {
     }
     private fun ws() { while (pos < text.length && text[pos].isWhitespace()) pos++ }
     private fun value(): Any? {
+        if (++depth > 32) throw IllegalArgumentException("JSON অনেক গভীরে nested")
+        try { return valueInner() } finally { depth-- }
+    }
+    private fun valueInner(): Any? {
         ws()
         if (pos >= text.length) throw IllegalArgumentException("JSON অসম্পূর্ণ")
         return when (text[pos]) {

@@ -47,7 +47,7 @@ class DataWidget : AppWidgetProvider() {
                 if (safe > 0) "আজ ${Fmt.bytes(today)} · বাজেট ${Fmt.bytes(safe)}/দিন"
                 else "আজ ${Fmt.bytes(today)}"
             )
-            val stale = at == 0L || System.currentTimeMillis() - at > 12L * 3600_000L
+            val stale = at == 0L || System.currentTimeMillis() - at > 6L * 3600_000L
             val timeStr = if (at > 0) {
                 Fmt.bn(
                     Instant.ofEpochMilli(at).atZone(DHAKA)
@@ -64,6 +64,12 @@ class DataWidget : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             views.setOnClickPendingIntent(R.id.widget_root, pi)
+            val refreshPi = PendingIntent.getBroadcast(
+                ctx, 3001,
+                Intent(ctx, CollectReceiver::class.java).setAction("com.primemonir.datatracker.WIDGET_REFRESH"),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            views.setOnClickPendingIntent(R.id.widget_refresh, refreshPi)
             mgr.updateAppWidget(id, views)
         }
     }
@@ -71,7 +77,10 @@ class DataWidget : AppWidgetProvider() {
 
 class CollectReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
+            intent.action == Intent.ACTION_TIMEZONE_CHANGED ||
+            intent.action == Intent.ACTION_TIME_CHANGED
+        ) {
             Store.schedulePeriodic(ctx)
         }
         val pending = goAsync()

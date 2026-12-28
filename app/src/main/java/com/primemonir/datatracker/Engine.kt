@@ -30,12 +30,19 @@ data class PackConfig(
     val price: Double = 219.0,
     // 2026-12-26 21:42 +06:00 / 2027-01-25 21:42 +06:00
     val startMs: Long = 1798299720000L,
-    val expiryMs: Long = 1800891720000L
+    val expiryMs: Long = 1800891720000L,
+    /** V4: স্থায়ী pack identity। খালি = v3.1 legacy (migration-এ বসবে)। */
+    val packUuid: String = ""
 ) {
     val limitBytes: Double get() = limitGb * 1e9
     val limitBytesL: Long get() = (limitGb * 1e9).roundToLong()
-    /** start বা limit বদলালে নতুন pack — পুরনো ledger archive-এ থাকে */
-    val packId: String get() = "$startMs-${trimNumId(limitGb)}"
+    /** v3.1 derived id — শুধু legacy match/migration-এর জন্য */
+    val legacyPackId: String get() = "$startMs-${trimNumId(limitGb)}"
+    /** Identity: UUID থাকলে সেটাই, নইলে legacy (backward compatible) */
+    val packId: String get() = packUuid.ifEmpty { legacyPackId }
+    fun isValid(): Boolean =
+        limitGb.isFinite() && warnGb.isFinite() && dangerGb.isFinite() && price.isFinite() &&
+            limitGb > 0 && warnGb >= 0 && dangerGb >= 0 && price >= 0 && expiryMs > startMs
 }
 
 fun trimNumId(v: Double): String =
@@ -102,13 +109,40 @@ data class Ledger(
     val appsTodayDate: LocalDate? = null,
     val createdAtMs: Long = 0,
     val lastCollectMs: Long = 0,
-    val cfgSnapshot: PackConfig? = null
+    val cfgSnapshot: PackConfig? = null,
+    // V4 data-quality persist (restart-এ STALE/PARTIAL মুছে যাবে না)
+    val lastQuality: DataQuality = DataQuality.OK,
+    val qualityNote: String? = null,
+    val qualityAtMs: Long = 0,
+    val lastAttemptMs: Long = 0,
+    val lastSuccessMs: Long = 0,
+    val lastReconcileMs: Long = 0,
+    val lastSource: String = "",
+    val legacyPackId: String = ""
 ) {
     val adjustmentTotal: Long get() = adjustments.sumOf { it.bytes }
     val mobileSum: Long get() = days.values.sumOf { it.mobile }
 }
 
-enum class DataQuality { OK, STALE_SOURCE, NO_PERMISSION, PARTIAL_HISTORY, CLOCK_SKEW }
+enum class DataQuality { OK, STALE_SOURCE, NO_PERMISSION, PARTIAL_HISTORY, CLOCK_SKEW, QUERY_FAILED }
+
+/** V4: query failure কখনো zero নয় — প্রতিটা field-এর নিজের status। */
+enum class QueryStatus { OK, EMPTY_WINDOW, FAILED, NOT_QUERIED }
+
+data class FieldResult(val rx: Long = 0, val tx: Long = 0, val status: QueryStatus = QueryStatus.OK) {
+    val total: Long get() = rx + tx
+    val known: Boolean get() = status == QueryStatus.OK || status == QueryStatus.EMPTY_WINDOW
+}
+
+sealed class AppsResult {
+    data class Ok(val apps: List<AppUsage>) : AppsResult()
+    data class Failed(val kind: String) : AppsResult()
+    object NotQueried : AppsResult()
+}
+
+data class QueryFailure(val window: String, val kind: String)
+
+enum class CollectMode { CACHED, REFRESH, RECONCILE }
 
 data class RawDay(
     val date: LocalDate,
@@ -117,10 +151,19 @@ data class RawDay(
     val wifiRx: Long = 0,
     val wifiTx: Long = 0,
     val hourlyMobile: List<Long>? = null,
-    val hasData: Boolean = true
+    val hasData: Boolean = true,
+    // V4 result status; default OK = পুরনো caller/test-এর অর্থ অপরিবর্তিত।
+    // FAILED হলে সংশ্লিষ্ট rx/tx অর্থহীন — reconcile পড়বে না।
+    val mobileStatus: QueryStatus = QueryStatus.OK,
+    val wifiStatus: QueryStatus = QueryStatus.OK,
+    val hourlyStatus: QueryStatus = QueryStatus.OK
 ) {
     val mobile: Long get() = mobRx + mobTx
     val wifi: Long get() = wifiRx + wifiTx
+    val mobileKnown: Boolean get() =
+        mobileStatus == QueryStatus.OK || mobileStatus == QueryStatus.EMPTY_WINDOW
+    val wifiKnown: Boolean get() =
+        wifiStatus == QueryStatus.OK || wifiStatus == QueryStatus.EMPTY_WINDOW
 }
 
 data class RawCollect(
@@ -132,8 +175,21 @@ data class RawCollect(
     val appsPackWifi: List<AppUsage> = emptyList(),
     val appsTodayMobile: List<AppUsage> = emptyList(),
     val appsTodayWifi: List<AppUsage> = emptyList(),
-    val bucketCount: Int = 0
-)
+    val bucketCount: Int = 0,
+    // V4: app query failure empty-list নয়; null = NOT_QUERIED/legacy পথ
+    val appsPackMobileResult: AppsResult? = null,
+    val appsPackWifiResult: AppsResult? = null,
+    val appsTodayMobileResult: AppsResult? = null,
+    val appsTodayWifiResult: AppsResult? = null,
+    val failures: List<QueryFailure> = emptyList(),
+    val deviceTotalMobileStatus: QueryStatus = QueryStatus.OK,
+    val deviceTotalWifiStatus: QueryStatus = QueryStatus.OK
+) {
+    val hasFailure: Boolean get() = failures.isNotEmpty() ||
+        days.any { !it.mobileKnown || !it.wifiKnown } ||
+        listOf(appsPackMobileResult, appsPackWifiResult, appsTodayMobileResult, appsTodayWifiResult)
+            .any { it is AppsResult.Failed }
+}
 
 data class ReconcileResult(
     val ledger: Ledger,
@@ -394,7 +450,11 @@ object Engine {
         for (rec in buckets) {
             if (rec.durSec <= 0 || rec.rx < 0 || rec.tx < 0) continue
             val left = max(rec.stSec.toDouble(), startSec)
-            val right = min((rec.stSec + rec.durSec).toDouble(), nowSec)
+            // V4 parity: mobile pack expiry-তে আটকানো (NetstatsSource-এর মতো);
+            // WiFi তথ্যমাত্র, মেয়াদের পরেও চলতে পারে।
+            val capSec = if (rec.network == Network.MOBILE)
+                min(nowSec, cfg.expiryMs / 1000.0) else nowSec
+            val right = min((rec.stSec + rec.durSec).toDouble(), capSec)
             if (right <= left) continue
             val ratio = (right - left) / rec.durSec
             val rb = rec.rx * ratio
@@ -556,6 +616,17 @@ object Engine {
         return out
     }
 
+    /** V4 CollectMode সংস্করণ: CACHED=কোনো query নয়, REFRESH=আজ+২+incomplete, RECONCILE=সব */
+    fun daysToQuery(
+        startDate: LocalDate, today: LocalDate,
+        ledgerDays: Map<LocalDate, DayRecord>, mode: CollectMode,
+        zone: ZoneId = DHAKA
+    ): List<LocalDate> = when (mode) {
+        CollectMode.CACHED -> emptyList()
+        CollectMode.REFRESH -> daysToQuery(startDate, today, ledgerDays, false, zone)
+        CollectMode.RECONCILE -> daysToQuery(startDate, today, ledgerDays, true, zone)
+    }
+
     fun coverageOf(cfg: PackConfig, date: LocalDate, nowMs: Long, zone: ZoneId = DHAKA): Double {
         val dayStart = date.atStartOfDay(zone).toInstant().toEpochMilli()
         val dayEnd = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
@@ -592,7 +663,8 @@ object Engine {
         raw: RawCollect?,
         nowMs: Long,
         zone: ZoneId = DHAKA,
-        noPermission: Boolean = false
+        noPermission: Boolean = false,
+        mode: CollectMode = CollectMode.REFRESH
     ): ReconcileResult {
         val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
         val startDate = Instant.ofEpochMilli(cfg.startMs).atZone(zone).toLocalDate()
@@ -600,60 +672,80 @@ object Engine {
         var note: String? = null
         val days = ledger.days.toMutableMap()
         var adjustments = ledger.adjustments
+        var anyFailure = false
+        var anySuccess = false
 
         if (raw != null) {
+            if (raw.hasFailure) anyFailure = true
             for (rd in raw.days) {
                 if (rd.date.isBefore(startDate) || rd.date.isAfter(today)) continue
                 val old = days[rd.date]
                 val isToday = rd.date == today
+                // V4 সিদ্ধান্ত: complete-এর শর্ত mobile সফল (OK/EMPTY_WINDOW)।
+                // WiFi তথ্যমাত্র — WiFi failure complete আটকাবে না, কিন্তু
+                // quality QUERY_FAILED হবে। FAILED দিন complete=false,
+                // তাই daysToQuery পরের বার আবার চাইবে (poisoning নয়)।
+                val dayComplete = !isToday && rd.mobileKnown
+                if (rd.mobileKnown || rd.wifiKnown) anySuccess = true
+                if (!rd.mobileKnown || !rd.wifiKnown) anyFailure = true
                 if (old == null) {
                     days[rd.date] = DayRecord(
-                        date = rd.date, mobRx = rd.mobRx, mobTx = rd.mobTx,
-                        wifiRx = rd.wifiRx, wifiTx = rd.wifiTx,
-                        source = raw.source, complete = !isToday,
-                        updatedAtMs = nowMs,
-                        hourlyMobile = rd.hourlyMobile ?: List(24) { 0L },
-                        hasData = rd.hasData
+                        date = rd.date,
+                        mobRx = if (rd.mobileKnown) rd.mobRx else 0,
+                        mobTx = if (rd.mobileKnown) rd.mobTx else 0,
+                        wifiRx = if (rd.wifiKnown) rd.wifiRx else 0,
+                        wifiTx = if (rd.wifiKnown) rd.wifiTx else 0,
+                        source = raw.source, complete = dayComplete,
+                        updatedAtMs = if (rd.mobileKnown) nowMs else 0,
+                        hourlyMobile = if (rd.hourlyStatus == QueryStatus.FAILED) List(24) { 0L }
+                            else rd.hourlyMobile ?: List(24) { 0L },
+                        hasData = rd.mobileKnown && rd.hasData
                     )
                     continue
                 }
                 var tol = tolOf(old.mobile)
                 if (old.source != raw.source && old.source != "NONE") tol *= 2
-                val mobShrank = rd.mobile < old.mobile - tol
-                val wifiShrank = rd.wifi < old.wifi - tolOf(old.wifi)
+                val mobShrank = rd.mobileKnown && rd.mobile < old.mobile - tol
+                val wifiShrank = rd.wifiKnown && rd.wifi < old.wifi - tolOf(old.wifi)
                 if (mobShrank || wifiShrank) {
-                    // Android history থেকে কম হিসাব — সংরক্ষিতটাই থাকবে
                     if (quality == DataQuality.OK) {
                         quality = DataQuality.STALE_SOURCE
                         note = "Android history থেকে কিছু হিসাব সরে গেছে — জমানো (ledger) হিসাব দেখানো হচ্ছে, মোট কমবে না।"
                     }
                 }
-                val takeMob = !mobShrank && (isToday || rd.mobile > old.mobile + tol || !old.hasData)
-                val takeWifi = !wifiShrank && (isToday || rd.wifi > old.wifi + tolOf(old.wifi) || !old.hasData)
+                val takeMob = rd.mobileKnown && !mobShrank &&
+                    (isToday || rd.mobile > old.mobile + tol || !old.hasData)
+                val takeWifi = rd.wifiKnown && !wifiShrank &&
+                    (isToday || rd.wifi > old.wifi + tolOf(old.wifi) || !old.hasData)
                 val hourly = when {
-                    rd.hourlyMobile == null -> old.hourlyMobile
+                    rd.hourlyMobile == null || rd.hourlyStatus == QueryStatus.FAILED -> old.hourlyMobile
                     mobShrank -> old.hourlyMobile.mapIndexed { i, v -> max(v, rd.hourlyMobile.getOrElse(i) { 0L }) }
                     rd.hourlyMobile.sum() >= old.hourlyMobile.sum() -> rd.hourlyMobile
                     else -> old.hourlyMobile
                 }
+                val tookSomething = takeMob || takeWifi
                 days[rd.date] = old.copy(
                     mobRx = if (takeMob) rd.mobRx else old.mobRx,
                     mobTx = if (takeMob) rd.mobTx else old.mobTx,
                     wifiRx = if (takeWifi) rd.wifiRx else old.wifiRx,
                     wifiTx = if (takeWifi) rd.wifiTx else old.wifiTx,
-                    source = if (takeMob || takeWifi) {
+                    source = if (tookSomething) {
                         if (old.source != "NONE" && old.source != raw.source) "MERGED" else raw.source
                     } else old.source,
-                    complete = !isToday,
-                    updatedAtMs = nowMs,
+                    // সফল mobile query-তেই complete; ব্যর্থ হলে পুরনো complete
+                    // থাকলেও তা আগের সফলতার প্রমাণ — নামানো হবে না, বাড়ানোও নয়
+                    complete = if (rd.mobileKnown) dayComplete else old.complete && !isToday,
+                    updatedAtMs = if (tookSomething || rd.mobileKnown) nowMs else old.updatedAtMs,
                     hourlyMobile = hourly,
-                    hasData = old.hasData || rd.hasData
+                    hasData = old.hasData || (rd.mobileKnown && rd.hasData)
                 )
             }
 
-            // Cross-check: device total বনাম ledger + adjustment
-            val devTotal = raw.deviceTotalMobile
+            // Cross-check শুধু সফল device total-এ
+            val devTotal = if (raw.deviceTotalMobileStatus == QueryStatus.FAILED) null
+                else raw.deviceTotalMobile
             if (devTotal != null && devTotal > 0) {
+                anySuccess = true
                 val ledgerSum = days.values.sumOf { it.mobile } + adjustments.sumOf { it.bytes }
                 val tol = tolOf(max(ledgerSum, devTotal))
                 when {
@@ -685,8 +777,6 @@ object Engine {
             }
         }
 
-        // হারানো দিন শনাক্ত: pack শুরুর পরের complete দিন যার record নেই,
-        // অথবা প্রথম nonzero দিনের আগের 0-দিন (তথ্য নেই বলে ধরা হবে)
         val firstNonZero = days.values.filter { it.mobile > 0 }.minOfOrNull { it.date }
         val missing = mutableListOf<LocalDate>()
         var d = startDate
@@ -697,31 +787,57 @@ object Engine {
             if (unknown) missing += d
             d = d.plusDays(1)
         }
+        if (anyFailure && quality == DataQuality.OK) {
+            quality = DataQuality.QUERY_FAILED
+            note = "কিছু হিসাব আনা যায়নি — জমানো হিসাব দেখানো হচ্ছে, পরের update-এ আবার চেষ্টা হবে।"
+        }
         if (missing.isNotEmpty() && quality == DataQuality.OK) {
             quality = DataQuality.PARTIAL_HISTORY
             note = "শুরুর দিকের ${Fmt.bn(missing.size.toString())} দিনের হিসাব পাওয়া যায়নি — " +
                 "সেটিংস → হিসাব সংশোধনে হারানো পরিমাণ বসিয়ে মেলাতে পারো।"
         }
+        // raw null (ব্যর্থ collect): আগের persisted quality মুছবে না
+        if (raw == null && !noPermission && ledger.lastQuality != DataQuality.OK) {
+            quality = ledger.lastQuality
+            note = ledger.qualityNote
+        }
 
-        val appsPackMobile = if (raw != null && raw.appsPackMobile.isNotEmpty())
-            mergeAppsMax(ledger.appsPackMobile, raw.appsPackMobile) else ledger.appsPackMobile
-        val appsPackWifi = if (raw != null && raw.appsPackWifi.isNotEmpty())
-            mergeAppsMax(ledger.appsPackWifi, raw.appsPackWifi) else ledger.appsPackWifi
+        fun resolveApps(result: AppsResult?, legacy: List<AppUsage>, old: List<AppUsage>): List<AppUsage> =
+            when (result) {
+                is AppsResult.Ok -> if (result.apps.isEmpty()) old else mergeAppsMax(old, result.apps)
+                is AppsResult.Failed -> old   // failure = পুরনো snapshot, empty দিয়ে replace নয়
+                AppsResult.NotQueried -> old
+                null -> if (legacy.isNotEmpty()) mergeAppsMax(old, legacy) else old
+            }
+        val appsPackMobile = if (raw == null) ledger.appsPackMobile
+            else resolveApps(raw.appsPackMobileResult, raw.appsPackMobile, ledger.appsPackMobile)
+        val appsPackWifi = if (raw == null) ledger.appsPackWifi
+            else resolveApps(raw.appsPackWifiResult, raw.appsPackWifi, ledger.appsPackWifi)
         val sameDay = ledger.appsTodayDate == today
-        val appsTodayMobile = when {
-            raw == null -> if (sameDay) ledger.appsTodayMobile else emptyList()
-            !sameDay -> raw.appsTodayMobile
-            raw.appsTodayMobile.isEmpty() -> ledger.appsTodayMobile
-            else -> mergeAppsMax(ledger.appsTodayMobile, raw.appsTodayMobile)
+        fun resolveToday(result: AppsResult?, legacy: List<AppUsage>, old: List<AppUsage>): List<AppUsage> {
+            if (raw == null) return if (sameDay) old else emptyList()
+            return when (result) {
+                is AppsResult.Ok -> when {
+                    !sameDay -> result.apps
+                    result.apps.isEmpty() -> old
+                    else -> mergeAppsMax(old, result.apps)
+                }
+                is AppsResult.Failed -> if (sameDay) old else emptyList()
+                AppsResult.NotQueried -> if (sameDay) old else emptyList()
+                null -> when {
+                    !sameDay -> legacy
+                    legacy.isEmpty() -> old
+                    else -> mergeAppsMax(old, legacy)
+                }
+            }
         }
-        val appsTodayWifi = when {
-            raw == null -> if (sameDay) ledger.appsTodayWifi else emptyList()
-            !sameDay -> raw.appsTodayWifi
-            raw.appsTodayWifi.isEmpty() -> ledger.appsTodayWifi
-            else -> mergeAppsMax(ledger.appsTodayWifi, raw.appsTodayWifi)
-        }
+        val appsTodayMobile = resolveToday(raw?.appsTodayMobileResult, raw?.appsTodayMobile ?: emptyList(), ledger.appsTodayMobile)
+        val appsTodayWifi = resolveToday(raw?.appsTodayWifiResult, raw?.appsTodayWifi ?: emptyList(), ledger.appsTodayWifi)
+        if (raw != null && listOf(raw.appsPackMobileResult, raw.appsTodayMobileResult)
+                .any { it is AppsResult.Ok }) anySuccess = true
 
         val merged = ledger.copy(
+            packId = cfg.packId,
             days = days,
             adjustments = adjustments,
             appsPackMobile = appsPackMobile,
@@ -730,8 +846,19 @@ object Engine {
             appsTodayWifi = appsTodayWifi,
             appsTodayDate = today,
             createdAtMs = if (ledger.createdAtMs == 0L) nowMs else ledger.createdAtMs,
-            lastCollectMs = if (raw != null) nowMs else ledger.lastCollectMs,
-            cfgSnapshot = cfg
+            lastCollectMs = if (raw != null && anySuccess) nowMs else ledger.lastCollectMs,
+            cfgSnapshot = cfg,
+            lastQuality = quality,
+            qualityNote = note,
+            qualityAtMs = if (raw != null) nowMs else ledger.qualityAtMs,
+            lastAttemptMs = if (raw != null || noPermission) nowMs else ledger.lastAttemptMs,
+            lastSuccessMs = if (raw != null && anySuccess && !anyFailure) nowMs
+                else if (raw != null && anySuccess && ledger.lastSuccessMs == 0L) nowMs
+                else ledger.lastSuccessMs,
+            lastReconcileMs = if (mode == CollectMode.RECONCILE && raw != null && anySuccess) nowMs
+                else ledger.lastReconcileMs,
+            lastSource = raw?.source ?: ledger.lastSource,
+            legacyPackId = cfg.legacyPackId
         )
         return ReconcileResult(merged, quality, note)
     }
@@ -767,8 +894,8 @@ object Engine {
                 date = d,
                 mobile = rec?.mobile ?: 0,
                 wifi = rec?.wifi ?: 0,
-                hasData = known(rec) || d == today,
-                complete = d.isBefore(today),
+                hasData = known(rec),
+                complete = d.isBefore(today) && (rec?.complete == true),
                 coverage = coverageOf(cfg, d, nowMs, zone),
                 isToday = d == today
             )
@@ -861,7 +988,7 @@ object Engine {
             adjustments = ledger.adjustments,
             quality = quality,
             qualityNote = qualityNote,
-            collectedAtMs = if (ledger.lastCollectMs > 0) ledger.lastCollectMs else nowMs,
+            collectedAtMs = ledger.lastCollectMs,
             bucketCount = bucketCount,
             source = source,
             missingDays = missing

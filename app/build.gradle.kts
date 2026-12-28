@@ -15,26 +15,29 @@ android {
         applicationId = "com.primemonir.datatracker"
         minSdk = 26
         targetSdk = 37
-        versionCode = 4
-        versionName = "3.1.0"
+        versionCode = 5
+        versionName = "1.0.0"
     }
 
     signingConfigs {
-        getByName("debug") {
-            // v2-এর debug keystore হারিয়ে গেছে (audit-এর ঝুঁকি) — v3 থেকে
-            // keystore project-এ সংরক্ষিত, যাতে পরের update-এ signer না বদলায়।
-            // Standard debug password, গোপন নয়। Source ZIP-এ keystore যায় না।
-            // Keystore repo-তে নেই; থাকলে ব্যবহার হবে, না থাকলে default debug key
-            val ks = file("../debug.keystore")
-            if (ks.exists()) storeFile = ks
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        create("release") {
+            // Master keystore repo-র বাইরে; password ফাইল থেকে পড়া হয়,
+            // repo/chat/report-এ কখনো নয়। ফাইল না থাকলে release build
+            // signing ছাড়া ব্যর্থ হবে — সেটাই সৎ আচরণ।
+            val ks = file("../../keystore/prime-master.keystore")
+            val pwFile = file("../../keystore/prime-master-password.txt")
+            if (ks.exists() && pwFile.exists()) {
+                storeFile = ks
+                storePassword = pwFile.readText().trim()
+                keyAlias = "prime"
+                keyPassword = pwFile.readText().trim()
+            }
         }
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             // R8 full mode (gradle.properties) + resource shrinking
             isMinifyEnabled = true
             isShrinkResources = true

@@ -1,4 +1,10 @@
 # Changelog
+## 1.0.0 (public, versionCode 5) — 2026-12-28
+- V4 engine: query failure ≠ zero (Result status, FAILED দিন complete নয়, partial retry), CollectMode CACHED/REFRESH/RECONCILE, data quality persist, Double raw-bits prefs, import schema/range validation + today snapshot merge, ledger SHA-256 checksum + .bak recovery, cloud backup থেকে ledger বাদ, Pack UUID migration (legacy compatible)।
+- Design: V4 tokens light/dark, 60dp header logo+refresh, drawer control center, hero ring 204dp, Days ৭/১৪/৩০ + budget dashed + missing=gap, Apps summary/shared UID/VPN note, Pack health + 2-step form, Settings ৮ বিভাগ + Diagnostics Center, Liquid Glass pill nav, reduced motion।
+- Logo সব জায়গায় (adaptive icon safe zone, header/drawer/about/widget), About App + About Developer এক entry-তে।
+- Auto-update: দিনে ১বার GitHub latest release check, popup + ২৪ঘণ্টা snooze, download progress/cancel, size+SHA-256+package/version/signer যাচাই।
+- Insights/forecast confidence/anomaly, CSV/JSON/PDF export, first-run wizard।
 ## 3.1.0 — 2026-12-28
 - Perf: tab switch-এ double compose বন্ধ; App/দিন তালিকা আসল lazy (items + key), app icon LruCache + background load।
 - Perf: collect freshness gate (৫ মিনিট) + single-flight; pull-to-refresh force collect; UID→app নাম memoization।

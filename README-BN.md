@@ -1,9 +1,9 @@
-# Prime Data Tracker — Android App v3.1.0
+# Prime Data Tracker — Android App v1.0.0 (public)
 
 Robi pack-এর data হিসাব এখন সরাসরি app-এ। ঢুকলেই সব দেখা যাবে —
 Termux/dashboard file খোলার ঝামেলা শেষ।
 
-## v3.1.0-তে নতুন
+## v1.0.0-তে নতুন (V4)
 - অনেক কম lag: App তালিকা lazy + icon cache, tab বদল instant,
   অকারণ collect বন্ধ (৫ মিনিটের মধ্যে আবার নয়)।
 - Liquid Glass floating pill navigation — scroll করলে লুকায়,

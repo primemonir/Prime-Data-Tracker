@@ -1,40 +1,16 @@
 # Prime Data Tracker
 
-**বাংলা:** মোবাইল ডাটা প্যাকের হিসাব রাখার Android app — কত GB বাকি, আজ কত খরচ, নিরাপদ দৈনিক বাজেট কত, এই গতিতে প্যাক কতদিন যাবে। WiFi আর mobile data আলাদা ও মোট, app অনুযায়ী খরচ, দিনভিত্তিক ইতিহাস যা হারায় না।
+Android data-pack tracker by **Prime Monir** (Technology Builder) — কত বাকি,
+আজ কত খরচ, এই গতিতে মেয়াদ পর্যন্ত চলবে কি না।
 
-**English:** An Android app that tracks your mobile data pack — remaining GB, today's usage, safe daily budget, and how long the pack will last at the current pace. WiFi and mobile data tracked separately and together, per-app usage, and a daily history ledger that never silently shrinks.
+- Own daily ledger is the source of truth; totals never silently shrink.
+- Query failure is never shown as zero; missing days are gaps, not fake 0.
+- Per-app usage, day chart/heatmap, budget forecast with honest confidence.
+- CSV / JSON / PDF export, JSON import merge, widget, alerts.
+- Auto-update from GitHub Releases with SHA-256 + signer verification.
+- All accounting stays on the phone; internet is only used for the daily
+  update check. Ledger is excluded from cloud backup.
 
-## Features / যা আছে
-
-- Pack হিসাব: বাকি GB, মেয়াদ, নিরাপদ দৈনিক বাজেট, projection range ও আস্থা স্তর
-- আজ বনাম বাজেট সতর্কতা — আজ বাজেট ছাড়ালে কখনো "নিরাপদ" বলবে না
-- WiFi + mobile আলাদা ও মোট, app-wise (Mobile/WiFi/মোট × পুরো pack/আজ)
-- Persistent daily ledger — Android history থেকে পুরনো দিন সরে গেলেও হিসাব হারায় না
-- Manual calibration (হারানো খরচ যোগ / operator-এর মোটের সঙ্গে মেলানো)
-- কোন app কমালে কতদিন বাড়বে — actionable plan
-- Liquid Glass floating pill navigation, drawer, rubber-band pull-to-refresh
-- Light/dark theme, Bengali UI, widget, threshold alerts
-- Export CSV/JSON, import backup
-- NetworkStatsManager primary (root লাগে না), root fallback
-
-## Honest limits / সীমাবদ্ধতা
-
-- Operator-এর FUP গণনায় OTT-unlimited অংশ বাদ যেতে পারে — app-এর হিসাব Android-এর netstats অনুযায়ী, operator-এর হিসাবের সঙ্গে হুবহু নাও মিলতে পারে।
-- Dual-SIM হলে সব SIM-এর mobile একসঙ্গে গুনবে।
-- Background alert সর্বোচ্চ ~৬ ঘণ্টা দেরি হতে পারে।
-
-## Build
-
-Android Studio দিয়ে project খুলুন, অথবা Gradle দিয়ে:
-
-```bash
-./gradlew :app:assembleOptimized
-```
-
-`optimized` build type-এ R8 minify + resource shrinking চালু। Signing keystore repo-তে নেই — নিজের keystore দিয়ে sign করতে হবে।
-
-## License
-
-MIT — দেখুন [LICENSE](LICENSE)।
-
-Developed by **Prime Monir** (প্রাইম মনির), Bangladesh.
+Version 1.0.0 (versionCode 5), package `com.primemonir.datatracker`, MIT.
+Developer: https://prime-web.netlify.app · https://youtube.com/@pm-tech01 ·
+https://t.me/Primemonir

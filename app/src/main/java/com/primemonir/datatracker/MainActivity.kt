@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -127,34 +128,34 @@ import kotlinx.coroutines.withContext
 // ---- Palette (V3-DESIGN §3 — emerald identity, gradient নয়) ----
 private fun appColorScheme(dark: Boolean) = if (dark) {
     darkColorScheme(
-        primary = Color(0xFF5FC3A2), onPrimary = Color(0xFF06301F),
-        primaryContainer = Color(0xFF14402F), onPrimaryContainer = Color(0xFFB9E8D4),
+        primary = Color(0xFF63B89A), onPrimary = Color(0xFF06301F),
+        primaryContainer = Color(0xFF17402F), onPrimaryContainer = Color(0xFFBEE9D6),
         secondary = Color(0xFF8FC7AE), tertiary = Color(0xFF9CC3E0),
-        background = Color(0xFF0D1210), surface = Color(0xFF161D1A),
-        surfaceVariant = Color(0xFF1C2521),
-        surfaceContainerLow = Color(0xFF1C2521),
-        surfaceContainerHigh = Color(0xFF27322D),
-        surfaceContainer = Color(0xFF1C2521),
-        onBackground = Color(0xFFE4EDE8), onSurface = Color(0xFFE4EDE8),
+        background = Color(0xFF101513), surface = Color(0xFF191F1C),
+        surfaceVariant = Color(0xFF202824),
+        surfaceContainerLow = Color(0xFF202824),
+        surfaceContainer = Color(0xFF27312C),
+        surfaceContainerHigh = Color(0xFF313D37),
+        onBackground = Color(0xFFE3ECE7), onSurface = Color(0xFFE3ECE7),
         onSurfaceVariant = Color(0xFF9DB0A6),
-        outline = Color(0xFF3A4A42), outlineVariant = Color(0xFF26322C),
+        outline = Color(0xFF3E4D45), outlineVariant = Color(0xFF2A352F),
         error = Color(0xFFF08A80), errorContainer = Color(0xFF3D1A16),
         onErrorContainer = Color(0xFFF5C6C0)
     )
 } else {
     lightColorScheme(
-        primary = Color(0xFF0E6E55), onPrimary = Color.White,
-        primaryContainer = Color(0xFFD9EFE5), onPrimaryContainer = Color(0xFF0A4A39),
-        secondary = Color(0xFF3E7C66), tertiary = Color(0xFF7FA8C9),
-        background = Color(0xFFF4F7F5), surface = Color.White,
-        surfaceVariant = Color(0xFFEEF3F0),
-        surfaceContainerLow = Color(0xFFEEF3F0),
-        surfaceContainerHigh = Color(0xFFE2EAE5),
-        surfaceContainer = Color(0xFFEEF3F0),
-        onBackground = Color(0xFF122019), onSurface = Color(0xFF122019),
-        onSurfaceVariant = Color(0xFF55665D),
-        outline = Color(0xFFC4D2CA), outlineVariant = Color(0xFFDFE8E2),
-        error = Color(0xFFC2261B), errorContainer = Color(0xFFFBE7E4),
+        primary = Color(0xFF167A61), onPrimary = Color.White,
+        primaryContainer = Color(0xFFD7EFE5), onPrimaryContainer = Color(0xFF0B4A3A),
+        secondary = Color(0xFF3E7C66), tertiary = Color(0xFF6E97B8),
+        background = Color(0xFFF5F7F6), surface = Color.White,
+        surfaceVariant = Color(0xFFEDF2EF),
+        surfaceContainerLow = Color(0xFFEDF2EF),
+        surfaceContainer = Color(0xFFE4ECE8),
+        surfaceContainerHigh = Color(0xFFD8E3DD),
+        onBackground = Color(0xFF14201B), onSurface = Color(0xFF14201B),
+        onSurfaceVariant = Color(0xFF52645B),
+        outline = Color(0xFFB9C8C0), outlineVariant = Color(0xFFDCE6E0),
+        error = Color(0xFFBE2A20), errorContainer = Color(0xFFFBE7E4),
         onErrorContainer = Color(0xFF7A130C)
     )
 }
@@ -162,10 +163,10 @@ private fun appColorScheme(dark: Boolean) = if (dark) {
 private val LocalDark = compositionLocalOf { false }
 
 @Composable private fun warnColor(): Color =
-    if (LocalDark.current) Color(0xFFF2B25C) else Color(0xFFB45309)
+    if (LocalDark.current) Color(0xFFF2B25C) else Color(0xFFA85A08)
 
 @Composable private fun warnContainer(): Color =
-    if (LocalDark.current) Color(0xFF3A2A12) else Color(0xFFFDF0DC)
+    if (LocalDark.current) Color(0xFF3A2A12) else Color(0xFFFBEDD7)
 
 // TextStyle cache — প্রতি recompose-এ নতুন object নয় (শুধু main thread)
 private val tnumCache = HashMap<Pair<Double, FontWeight>, TextStyle>()
@@ -246,6 +247,13 @@ private fun AppRoot() {
     var loading by remember { mutableStateOf(true) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var showAbout by rememberSaveable { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<Update.ReleaseInfo?>(null) }
+    var updateChecking by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    var pendingInstall by remember { mutableStateOf<java.io.File?>(null) }
+    val reducedMotion = remember { Store.reducedMotion(ctx) }
     var navVisible by remember { mutableStateOf(true) }
     var resumeTick by remember { mutableIntStateOf(0) }
     var drawerWidthPx by remember { mutableIntStateOf(0) }
@@ -300,7 +308,79 @@ private fun AppRoot() {
         }
     }
 
+    // RefreshCoordinator ভূমিকা: button/pull/resume সব একই refresh() পথে,
+    // single-flight loading guard-এ। RECONCILE আলাদা স্পষ্ট কাজ।
+    fun reconcileAll() {
+        if (loading) return
+        loading = true
+        thread {
+            val snap = try { Store.collect(ctx, CollectMode.RECONCILE) }
+            catch (e: Exception) {
+                try { Store.loadSnapshot(ctx).copy(error = e.message) }
+                catch (_: Exception) { fallback(e.message) }
+            }
+            Handler(Looper.getMainLooper()).post { snapshot = snap; loading = false }
+        }
+    }
+
+    fun checkUpdate(manual: Boolean) {
+        if (updateChecking) return
+        updateChecking = true
+        thread {
+            val result = try { Update.check(ctx, manual) }
+            catch (_: Exception) { Update.CheckResult.Failed("ইন্টারনেট সংযোগ নেই") }
+            Handler(Looper.getMainLooper()).post {
+                updateChecking = false
+                when (result) {
+                    is Update.CheckResult.Available -> updateInfo = result.info
+                    is Update.CheckResult.Failed ->
+                        if (manual) scope.launch { snackbar.showSnackbar(result.message) }
+                    Update.CheckResult.UpToDate ->
+                        if (manual) scope.launch {
+                            snackbar.showSnackbar("আপনি সর্বশেষ version-এ আছেন")
+                        }
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownload(info: Update.ReleaseInfo) {
+        updateInfo = null
+        downloadProgress = 0L to info.assetSize
+        thread {
+            val result = Update.downloadAndVerify(ctx, info) { done, total ->
+                Handler(Looper.getMainLooper()).post { downloadProgress = done to total }
+            }
+            Handler(Looper.getMainLooper()).post {
+                downloadProgress = null
+                result.onSuccess { file ->
+                    if (Update.canInstall(ctx)) {
+                        try { Update.launchInstaller(ctx, file) } catch (_: Exception) { }
+                    } else {
+                        pendingInstall = file
+                        try { ctx.startActivity(Update.installPermissionIntent(ctx)) }
+                        catch (_: Exception) { }
+                        scope.launch {
+                            snackbar.showSnackbar(
+                                "Install-এর অনুমতি দাও, তারপর app-এ ফিরে এসো"
+                            )
+                        }
+                    }
+                }.onFailure { e ->
+                    scope.launch {
+                        snackbar.showSnackbar(e.message ?: "Update ব্যর্থ হয়েছে")
+                    }
+                }
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
+        // Auto update check: UI স্থির হওয়ার পর, দিনে ১বার, fail-silent
+        thread {
+            Thread.sleep(3000)
+            Handler(Looper.getMainLooper()).post { checkUpdate(manual = false) }
+        }
         thread {
             val snap0 = try {
                 Store.loadSnapshot(ctx)
@@ -327,12 +407,21 @@ private fun AppRoot() {
     DisposableEffect(Unit) {
         (ctx as? MainActivity)?.resumeCallback = {
             resumeTick++; navVisible = true; refresh(false)
+            val pending = pendingInstall
+            if (pending != null && Update.canInstall(ctx)) {
+                pendingInstall = null
+                try { Update.launchInstaller(ctx, pending) } catch (_: Exception) { }
+            }
         }
         onDispose { (ctx as? MainActivity)?.resumeCallback = null }
     }
     BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
-    BackHandler(enabled = showSettings) { showSettings = false; navVisible = true }
-    BackHandler(enabled = !showSettings && tab != 0) { tab = 0; navVisible = true }
+    BackHandler(enabled = showSettings || showDiagnostics || showAbout) {
+        showSettings = false; showDiagnostics = false; showAbout = false; navVisible = true
+    }
+    BackHandler(enabled = !showSettings && !showDiagnostics && !showAbout && tab != 0) {
+        tab = 0; navVisible = true
+    }
 
     fun applySettings(s: AppSettings) {
         Store.saveSettings(ctx, s)
@@ -342,11 +431,33 @@ private fun AppRoot() {
     // স্থির lambda — tab composable-গুলো skippable থাকবে
     val onMenu = remember<() -> Unit> { { scope.launch { drawerState.open() } } }
     val onBackSettings = remember<() -> Unit> {
-        { showSettings = false; navVisible = true }
+        { showSettings = false; showDiagnostics = false; showAbout = false; navVisible = true }
     }
     val onCloseDrawer = remember<() -> Unit> { { scope.launch { drawerState.close() } } }
     val onDrawerSettings = remember<() -> Unit> {
-        { scope.launch { drawerState.close() }; showSettings = true }
+        {
+            scope.launch { drawerState.close() }
+            showSettings = true; showDiagnostics = false; showAbout = false
+        }
+    }
+    val onDrawerDiagnostics = remember<() -> Unit> {
+        {
+            scope.launch { drawerState.close() }
+            showDiagnostics = true; showSettings = false; showAbout = false
+        }
+    }
+    val onDrawerAbout = remember<() -> Unit> {
+        {
+            scope.launch { drawerState.close() }
+            showAbout = true; showSettings = false; showDiagnostics = false
+        }
+    }
+    val onDrawerPack = remember<() -> Unit> {
+        {
+            scope.launch { drawerState.close() }
+            showSettings = false; showDiagnostics = false; showAbout = false
+            tab = 3; navVisible = true
+        }
     }
     val onDrawerShare = remember<() -> Unit> {
         {
@@ -393,6 +504,15 @@ private fun AppRoot() {
                                 onShare = onDrawerShare,
                                 onWidget = onDrawerWidget,
                                 onNotifications = onDrawerSettings,
+                                onDiagnostics = onDrawerDiagnostics,
+                                onAbout = onDrawerAbout,
+                                onPack = onDrawerPack,
+                                selected = when {
+                                    showSettings -> "settings"
+                                    showDiagnostics -> "diagnostics"
+                                    showAbout -> "about"
+                                    else -> ""
+                                },
                                 onWidth = onDrawerWidth
                             )
                         }
@@ -418,7 +538,7 @@ private fun AppRoot() {
                                 SnackbarHost(
                                     snackbar,
                                     Modifier.padding(
-                                        bottom = if (showSettings) 0.dp else 92.dp
+                                        bottom = if (showSettings || showDiagnostics || showAbout) 0.dp else 92.dp
                                     )
                                 )
                             },
@@ -426,10 +546,17 @@ private fun AppRoot() {
                                 TopBar(
                                     snapshot = snapshot,
                                     loading = loading,
-                                    showSettings = showSettings,
+                                    showSettings = showSettings || showDiagnostics || showAbout,
+                                    screenTitle = when {
+                                        showSettings -> "সেটিংস"
+                                        showDiagnostics -> "Diagnostics Center"
+                                        showAbout -> "সম্পর্কে"
+                                        else -> null
+                                    },
                                     resumeTick = resumeTick,
                                     onMenu = onMenu,
-                                    onBack = onBackSettings
+                                    onBack = onBackSettings,
+                                    onRefresh = onRefreshForce
                                 )
                             }
                         ) { pad ->
@@ -440,13 +567,31 @@ private fun AppRoot() {
                                 val snap = snapshot
                                 when {
                                     snap == null -> SkeletonScreen()
+                                    !snap.settings.wizardDone -> WizardScreen(
+                                        snapshot = snap,
+                                        onDone = onSettingsChange,
+                                        onSettings = onSettingsChange,
+                                        onPackSaved = { refresh(true) }
+                                    )
+                                    showDiagnostics -> DiagnosticsScreen(
+                                        snapshot = snap,
+                                        onReconcile = { reconcileAll() },
+                                        loading = loading
+                                    )
+                                    showAbout -> AboutScreen(
+                                        onCheckUpdate = { checkUpdate(manual = true) },
+                                        checking = updateChecking
+                                    )
                                     showSettings -> SettingsScreen(
                                         snapshot = snap,
                                         onSettings = onSettingsChange,
                                         onRefresh = onRefreshForce,
                                         onSnapshot = onSnapshot,
                                         snackbar = snackbar,
-                                        resumeTick = resumeTick
+                                        resumeTick = resumeTick,
+                                        onCheckUpdate = { checkUpdate(manual = true) },
+                                        updateChecking = updateChecking,
+                                        onReconcile = { reconcileAll() }
                                     )
                                     else -> AnimatedContent(
                                         targetState = tab,
@@ -477,7 +622,7 @@ private fun AppRoot() {
                                                 onSettings = onSettingsChange,
                                                 resumeTick = resumeTick
                                             )
-                                            1 -> DaysTab(snap, loading, onRefreshForce)
+                                            1 -> DaysTab(snap, loading, onRefreshForce, onSettingsChange)
                                             2 -> AppsTab(snap, loading, onRefreshForce)
                                             else -> PackTab(
                                                 snap, loading, onRefreshForce,
@@ -487,10 +632,12 @@ private fun AppRoot() {
                                         }
                                     }
                                 }
-                                if (!showSettings && snap != null) {
+                                if (!showSettings && !showDiagnostics && !showAbout &&
+                                    snap != null && snap.settings.wizardDone
+                                ) {
                                     GlassBottomNav(
                                         tab = tab,
-                                        visible = navVisible,
+                                        visible = navVisible || reducedMotion,
                                         onTab = onTabSelect,
                                         modifier = Modifier.align(Alignment.BottomCenter)
                                     )
@@ -499,6 +646,71 @@ private fun AppRoot() {
                         }
                     }
                 }
+            }
+            // ---- Auto-update popup / download progress ----
+            updateInfo?.let { info ->
+                AlertDialog(
+                    onDismissRequest = {
+                        Update.snooze(ctx, info.versionCode, System.currentTimeMillis())
+                        updateInfo = null
+                    },
+                    title = { Text("নতুন আপডেট আছে — v${Fmt.bn(info.versionName)}") },
+                    text = {
+                        Column(
+                            Modifier.heightIn(max = 320.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            Text(
+                                "আকার: ${Fmt.num(info.assetSize / 1e6, 1)} MB",
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                info.notes.lines().take(12).joinToString("\n"),
+                                fontSize = 13.sp
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Button(onClick = { startUpdateDownload(info) }) {
+                            Text("এখনই আপডেট")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            Update.snooze(ctx, info.versionCode, System.currentTimeMillis())
+                            updateInfo = null
+                        }) { Text("পরে") }
+                    }
+                )
+            }
+            downloadProgress?.let { (done, total) ->
+                AlertDialog(
+                    onDismissRequest = { },
+                    title = { Text("Update download হচ্ছে") },
+                    text = {
+                        Column {
+                            val pct = if (total > 0) (done * 100 / total).toInt() else 0
+                            LinearProgressIndicator(
+                                progress = { if (total > 0) done.toFloat() / total else 0f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "${Fmt.bn(pct.toString())}% · ${Fmt.num(done / 1e6, 1)} / ${Fmt.num(total / 1e6, 1)} MB",
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
+                    confirmButton = { },
+                    dismissButton = {
+                        TextButton(onClick = { Update.downloadCancelled = true }) {
+                            Text("বাতিল")
+                        }
+                    }
+                )
             }
         }
     }
@@ -643,15 +855,17 @@ private fun GlassTabItem(
     }
 }
 
-/** Slim premium header — refresh button নেই (pull-to-refresh-ই পথ) */
+/** V4 header 60dp: menu/back · logo 40dp · title · refresh (spinner একই box-এ) */
 @Composable
 private fun TopBar(
     snapshot: Snapshot?,
     loading: Boolean,
     showSettings: Boolean,
+    screenTitle: String? = null,
     resumeTick: Int,
     onMenu: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onRefresh: () -> Unit = {}
 ) {
     val subtitle = remember(snapshot, resumeTick) {
         if (snapshot == null) null else {
@@ -669,25 +883,27 @@ private fun TopBar(
     }
     Column(
         Modifier.fillMaxWidth()
-            .background(MaterialTheme.colorScheme.background)
+            .background(MaterialTheme.colorScheme.surface)
             .statusBarsPadding()
     ) {
         Row(
-            Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 8.dp),
+            Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
                 onClick = if (showSettings) onBack else onMenu,
-                modifier = Modifier.size(42.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     if (showSettings) Icons.Filled.ArrowBack else Icons.Filled.Menu,
                     contentDescription = if (showSettings) "ফিরে যাও" else "মেনু"
                 )
             }
+            PrimeLogo(40.dp, 10.dp)
+            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (showSettings) "সেটিংস" else "Prime Data Tracker",
+                    screenTitle ?: "Prime Data Tracker",
                     fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1
                 )
                 if (!showSettings && subtitle != null) {
@@ -708,17 +924,19 @@ private fun TopBar(
                     }
                 }
             }
-        }
-        // Loading-এর পাতলা progress line — জায়গা সংরক্ষিত, layout নড়ে না
-        Box(Modifier.fillMaxWidth().height(2.dp)) {
-            if (loading) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = Color.Transparent
-                )
+            if (!showSettings) {
+                IconButton(onClick = onRefresh, modifier = Modifier.size(48.dp)) {
+                    if (loading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp), strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(Icons.Filled.Refresh, contentDescription = "হিসাব update করো")
+                    }
+                }
             }
         }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
 }
 
@@ -730,94 +948,136 @@ private fun AppDrawer(
     onShare: () -> Unit,
     onWidget: () -> Unit,
     onNotifications: () -> Unit,
+    onDiagnostics: () -> Unit = {},
+    onAbout: () -> Unit = {},
+    onPack: () -> Unit = {},
+    selected: String = "",
     onWidth: (Int) -> Unit
 ) {
     val ctx = LocalContext.current
     val cfg = snapshot.cfg
     val p = snapshot.plan
+    val s = snapshot.summary
     ModalDrawerSheet(
-        modifier = Modifier.width(300.dp).onSizeChanged { onWidth(it.width) },
+        modifier = Modifier.width(312.dp).onSizeChanged { onWidth(it.width) },
         drawerContainerColor = MaterialTheme.colorScheme.surface
     ) {
-        Column(Modifier.padding(20.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                AppIcon(ctx.packageName, "Prime Data Tracker", 44.dp)
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Text("Prime Data Tracker", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        Column(
+            Modifier.verticalScroll(rememberScrollState())
+        ) {
+            Column(Modifier.padding(20.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PrimeLogo(56.dp, 14.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text("Prime Data Tracker", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "সংস্করণ ${Fmt.bn(Update.installedVersionName(ctx))}",
+                            fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .clickable { onPack() }
+                        .padding(14.dp)
+                ) {
                     Text(
-                        "সংস্করণ ${Fmt.bn("3.1.0")}",
+                        cfg.packName, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "বাকি ${Fmt.bytes(p.remaining)}",
+                        style = tnum(19.0, FontWeight.SemiBold)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { (p.pctUsed / 100).toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "আজ ${Fmt.bytes(s.todayMobile)} · বাজেট ${Fmt.bytes(p.safePerDay)}/দিন · মেয়াদ ${Fmt.bn(p.daysLeftCal.toString())} দিন বাকি",
                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                Spacer(Modifier.height(14.dp))
+                // Status block — অবস্থা দেখা; বদলানো Settings-এ (duplicate toggle নয়)
+                val stale = s.collectedAtMs > 0 &&
+                    System.currentTimeMillis() - s.collectedAtMs > 6L * 3600_000L
+                listOf(
+                    Triple("হিসাবের উৎস", when (snapshot.settings.sourceMode) {
+                        1 -> "NetworkStats"; 2 -> "Root"; else -> "Auto"
+                    }, onSettings),
+                    Triple("সতর্কতা notification",
+                        if (snapshot.settings.notifications) "চালু" else "বন্ধ", onNotifications),
+                    Triple("শেষ update",
+                        if (s.collectedAtMs > 0) timeLabel(s.collectedAtMs) +
+                            if (stale) " · পুরনো" else "" else "—", onSettings)
+                ).forEach { (label, value, action) ->
+                    Row(
+                        Modifier.fillMaxWidth().height(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { action() }
+                            .padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Text(
+                            value, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                            color = if (label == "শেষ update" && stale) warnColor()
+                                else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.clip(RoundedCornerShape(999.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(Modifier.height(8.dp))
+            NavigationDrawerItem(
+                label = { Text("সেটিংস") },
+                icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
+                selected = selected == "settings", onClick = onSettings,
+                modifier = Modifier.padding(horizontal = 12.dp)
+            )
+            NavigationDrawerItem(
+                label = { Text("Diagnostics Center") },
+                icon = { Icon(Icons.Filled.Info, contentDescription = null) },
+                selected = selected == "diagnostics", onClick = onDiagnostics,
+                modifier = Modifier.padding(horizontal = 12.dp)
+            )
+            NavigationDrawerItem(
+                label = { Text("হিসাব share করো") },
+                icon = { Icon(Icons.Filled.Share, contentDescription = null) },
+                selected = false, onClick = onShare,
+                modifier = Modifier.padding(horizontal = 12.dp)
+            )
+            NavigationDrawerItem(
+                label = { Text("হোম স্ক্রিনে widget যোগ করো") },
+                icon = { Icon(Icons.Filled.Star, contentDescription = null) },
+                selected = false, onClick = onWidget,
+                modifier = Modifier.padding(horizontal = 12.dp)
+            )
+            NavigationDrawerItem(
+                label = { Text("সম্পর্কে") },
+                icon = { Icon(Icons.Filled.Info, contentDescription = null) },
+                selected = selected == "about", onClick = onAbout,
+                modifier = Modifier.padding(horizontal = 12.dp)
+            )
             Spacer(Modifier.height(16.dp))
-            Column(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                    .padding(14.dp)
-            ) {
-                Text(
-                    cfg.packName, fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    "বাকি ${Fmt.bytes(p.remaining)}",
-                    style = tnum(19.0, FontWeight.SemiBold)
-                )
-                Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { (p.pctUsed / 100).toFloat().coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(6.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "আজ ${Fmt.bytes(snapshot.summary.todayMobile)} · বাজেট ${Fmt.bytes(p.safePerDay)}/দিন",
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            Text(
+                "সব হিসাব ফোনেই থাকে — internet শুধু update check-এ।",
+                fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+            )
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(Modifier.height(8.dp))
-        NavigationDrawerItem(
-            label = { Text("সেটিংস") },
-            icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
-            selected = false, onClick = onSettings,
-            modifier = Modifier.padding(horizontal = 12.dp)
-        )
-        NavigationDrawerItem(
-            label = { Text("হিসাব share করো") },
-            icon = { Icon(Icons.Filled.Share, contentDescription = null) },
-            selected = false, onClick = onShare,
-            modifier = Modifier.padding(horizontal = 12.dp)
-        )
-        NavigationDrawerItem(
-            label = { Text("হোম স্ক্রিনে widget") },
-            icon = { Icon(Icons.Filled.Star, contentDescription = null) },
-            selected = false, onClick = onWidget,
-            modifier = Modifier.padding(horizontal = 12.dp)
-        )
-        NavigationDrawerItem(
-            label = { Text("সতর্কতা notification") },
-            icon = { Icon(Icons.Filled.Notifications, contentDescription = null) },
-            badge = {
-                Text(
-                    if (snapshot.settings.notifications) "চালু" else "বন্ধ",
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            },
-            selected = false, onClick = onNotifications,
-            modifier = Modifier.padding(horizontal = 12.dp)
-        )
-        Spacer(Modifier.height(16.dp))
-        Text(
-            "সব হিসাব ফোনেই থাকে, বাইরে যায় না।",
-            fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 20.dp)
-        )
     }
 }
 
@@ -1121,6 +1381,7 @@ private fun HomeTab(
             // Data-gap / quality banner
             if (s.quality == DataQuality.STALE_SOURCE ||
                 s.quality == DataQuality.PARTIAL_HISTORY ||
+                s.quality == DataQuality.QUERY_FAILED ||
                 s.quality == DataQuality.CLOCK_SKEW
             ) {
                 item {
@@ -1175,63 +1436,78 @@ private fun HomeTab(
                 )
             }
 
-            // Hero card: বাকি GB ring + stat + আজকের বাজেট bar + pace
+            // Hero card V4: hybrid ring কেন্দ্রে (190–220dp) + ৩ quick stat
+            item {
+                CardBox {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        UsageRing(cfg, s, p)
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(Modifier.height(12.dp))
+                    Row {
+                        StatCell("আজ খরচ", Fmt.bytes(s.todayMobile), Modifier.weight(1f))
+                        StatCell(
+                            "নিরাপদ বাজেট",
+                            Fmt.bytes(p.safePerDay) + "/দিন",
+                            Modifier.weight(1f)
+                        )
+                        StatCell(
+                            "মেয়াদ বাকি",
+                            if (p.notStarted) "শুরু হয়নি"
+                            else "${Fmt.bn(p.daysLeftCal.toString())} দিন",
+                            Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "মোট খরচ ${Fmt.bytes(s.totalMobile)} · দৈনিক গড় " +
+                            (p.avgComplete?.let { Fmt.bytes(it) } ?: "—") +
+                            " · ${Plan.statusLabel(p.status)} · মেয়াদ ${dateLabel(cfg.expiryMs)}",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            // Daily budget আলাদা card
+            item {
+                CardBox {
+                    BudgetBar(s, p)
+                }
+            }
+            // Prediction + confidence আলাদা card (ভিত্তি লুকানো নয়)
             item {
                 CardBox {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        UsageRing(cfg, s, p)
-                        Spacer(Modifier.width(18.dp))
-                        Column(
-                            Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            StatCell("আজ খরচ (mobile)", Fmt.bytes(s.todayMobile))
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            StatCell(
-                                "নিরাপদ দৈনিক বাজেট",
-                                Fmt.bytes(p.safePerDay) + "/দিন"
+                        Column(Modifier.weight(1f)) {
+                            SectionTitle("পূর্বাভাস")
+                            Text(
+                                projectionText(cfg, p),
+                                fontSize = 14.sp, fontWeight = FontWeight.Medium
                             )
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            StatCell(
-                                "মেয়াদ বাকি",
-                                if (p.notStarted) "শুরু হয়নি"
-                                else "${Fmt.bn(p.daysLeftCal.toString())} দিন · ${dateLabel(cfg.expiryMs)}"
-                            )
+                            V4Insights.forecastBasis(s, p)?.let {
+                                Text(it, fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Spacer(Modifier.height(14.dp))
-                    Row {
-                        StatCell("মোট খরচ", Fmt.bytes(s.totalMobile), Modifier.weight(1f))
-                        StatCell(
-                            "দৈনিক গড় (পূর্ণ দিন)",
-                            p.avgComplete?.let { Fmt.bytes(it) } ?: "—",
-                            Modifier.weight(1f)
-                        )
-                        StatCell(
-                            "অবস্থা",
-                            Plan.statusLabel(p.status),
-                            Modifier.weight(1f)
+                        Text(
+                            "আস্থা ${p.confidence}",
+                            fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.clip(RoundedCornerShape(999.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
-                    Spacer(Modifier.height(16.dp))
-                    BudgetBar(s, p)
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
                     PaceBar(p)
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        projectionText(cfg, p),
-                        fontSize = 12.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
 
             // Mobile / WiFi / মোট
             item {
                 CardBox {
-                    SectionTitle("Mobile / WiFi হিসাব", "Pack থেকে শুধু mobile কাটে; WiFi তথ্যের জন্য")
+                    SectionTitle("Mobile download / upload", "Pack থেকে শুধু mobile কাটে; WiFi তথ্যের জন্য")
                     Row {
                         StatCell("Mobile মোট", Fmt.bytes(s.totalMobile), Modifier.weight(1f))
                         StatCell("WiFi মোট", Fmt.bytes(s.totalWifi), Modifier.weight(1f))
@@ -1272,12 +1548,15 @@ private fun HomeTab(
             // Smart insight + app insight + top-3
             item {
                 CardBox {
-                    SectionTitle("Smart insight")
-                    Text(
-                        insight,
-                        fontSize = 13.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    SectionTitle("Insights")
+                    V4Insights.insightLines(cfg, s, p).forEach { line ->
+                        Text(
+                            line,
+                            fontSize = 13.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
                     appInsights.forEach { ins ->
                         Spacer(Modifier.height(8.dp))
                         Text(
@@ -1298,10 +1577,10 @@ private fun HomeTab(
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            "সবচেয়ে বেশি খরচের app (mobile)",
+                            "আজ সবচেয়ে বেশি খরচের app",
                             fontSize = 13.sp, fontWeight = FontWeight.SemiBold
                         )
-                        s.appsMobile.take(3).forEach { app ->
+                        (s.appsTodayMobile.ifEmpty { s.appsMobile }).take(5).forEach { app ->
                             Row(
                                 Modifier.fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
@@ -1390,7 +1669,7 @@ private fun UsageRing(cfg: PackConfig, s: Summary, p: PlanResult) {
     val target = (p.pctUsed / 100).toFloat().coerceIn(0f, 1f)
     // State object রেখে মান শুধু Canvas draw-তে পড়া — প্রতি frame
     // recompose নয়, শুধু redraw।
-    val animated = animateFloatAsState(target, tween(700), label = "ring")
+    val animated = animateFloatAsState(target, tween(350), label = "ring")
     val ringColor = when {
         s.totalMobile / 1e9 >= cfg.dangerGb -> MaterialTheme.colorScheme.error
         s.totalMobile / 1e9 >= cfg.warnGb -> warnColor()
@@ -1399,9 +1678,9 @@ private fun UsageRing(cfg: PackConfig, s: Summary, p: PlanResult) {
     val track = MaterialTheme.colorScheme.surfaceContainerLow
     val warnTick = warnColor()
     val dangerTick = MaterialTheme.colorScheme.error
-    Box(Modifier.size(156.dp), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(204.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
-            val stroke = 12.dp.toPx()
+            val stroke = 14.dp.toPx()
             val inset = stroke / 2 + 4.dp.toPx()
             val arcSize = Size(size.width - inset * 2, size.height - inset * 2)
             val topLeft = Offset(inset, inset)
@@ -1450,7 +1729,7 @@ private fun UsageRing(cfg: PackConfig, s: Summary, p: PlanResult) {
                 "বাকি আছে", fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Text(Fmt.bytes(p.remaining), style = tnum(24.0, FontWeight.SemiBold))
+            Text(Fmt.bytes(p.remaining), style = tnum(32.0, FontWeight.SemiBold))
             Text(
                 "${Fmt.bn(trimNumId(cfg.limitGb))} GB-এর মধ্যে · ${Fmt.pct(p.pctUsed)} শেষ",
                 fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1863,10 +2142,14 @@ private fun Modifier.cardSegment(
 }
 
 @Composable
-private fun DaysTab(snapshot: Snapshot, loading: Boolean, onRefresh: () -> Unit) {
+private fun DaysTab(
+    snapshot: Snapshot, loading: Boolean, onRefresh: () -> Unit,
+    onSettings: (AppSettings) -> Unit = {}
+) {
     val s = snapshot.summary
     val p = snapshot.plan
-    val last14 = remember(s.perDay) { s.perDay.takeLast(14) }
+    val range = snapshot.settings.daysRange.takeIf { it in listOf(7, 14, 30) } ?: 14
+    val last14 = remember(s.perDay, range) { s.perDay.takeLast(range) }
     val completePts = remember(s.perDay) {
         s.perDay.filter { it.complete && it.hasData && it.coverage >= 0.5 }
     }
@@ -1897,6 +2180,39 @@ private fun DaysTab(snapshot: Snapshot, loading: Boolean, onRefresh: () -> Unit)
             )
         ) {
             item {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 14.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf(7, 14, 30).forEach { r ->
+                        val selected = range == r
+                        Box(
+                            Modifier.weight(1f).height(40.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(
+                                    if (selected) MaterialTheme.colorScheme.surface
+                                    else Color.Transparent
+                                )
+                                .clickable {
+                                    onSettings(snapshot.settings.copy(daysRange = r))
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "${Fmt.bn(r.toString())} দিন",
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+            item {
                 Box(Modifier.padding(bottom = 14.dp)) {
                     CardBox {
                         SectionTitle(
@@ -1911,14 +2227,15 @@ private fun DaysTab(snapshot: Snapshot, loading: Boolean, onRefresh: () -> Unit)
                                 labels = chartLabels,
                                 labelEvery = if (last14.size > 7) 2 else 1,
                                 highlightIndex = last14.indexOfFirst { it.isToday },
-                                referenceValue = p.avgComplete,
-                                referenceLabel = p.avgComplete?.let {
-                                    "গড় ${Fmt.bytes(it)}/দিন (dashed line)"
-                                },
+                                referenceValue = p.safePerDay.takeIf { it > 0 },
+                                referenceLabel = if (p.safePerDay > 0)
+                                    "বাজেট ${Fmt.bytes(p.safePerDay)}/দিন (dashed line)" +
+                                        (p.avgComplete?.let { " · গড় ${Fmt.bytes(it)}/দিন" } ?: "")
+                                else null,
                                 missing = chartMissing,
                                 tooltipFor = { i, v ->
                                     val pt = last14[i]
-                                    if (!pt.hasData) "${dateLabel(pt.date)} · তথ্য নেই"
+                                    if (!pt.hasData) "${dateLabel(pt.date)} · হিসাব নেই"
                                     else "${dateLabel(pt.date)} · mobile ${Fmt.bytes(v)} · WiFi ${Fmt.bytes(pt.wifi)}"
                                 }
                             )
@@ -1949,7 +2266,7 @@ private fun DaysTab(snapshot: Snapshot, loading: Boolean, onRefresh: () -> Unit)
                     CardBox {
                         SectionTitle(
                             "সপ্তাহের তুলনা",
-                            "শেষ পূর্ণ ৭ দিন বনাম আগের পূর্ণ ৭ দিন (আজ বাদ)"
+                            "শেষ পূর্ণ ৭ দিন বনাম আগের পূর্ণ ৭ দিন (আজ বাদ, missing দিন বাদ দিয়ে)"
                         )
                         if (!s.weekPrevAvailable) {
                             EmptyBox(
@@ -2292,6 +2609,23 @@ private fun AppsTab(snapshot: Snapshot, loading: Boolean, onRefresh: () -> Unit)
         ) {
             item {
                 Box(Modifier.padding(bottom = 12.dp)) {
+                    CardBox {
+                        Row {
+                            StatCell("মোট খরচ", Fmt.bytes(baseTotal), Modifier.weight(1f))
+                            StatCell("App সংখ্যা", Fmt.bn(baseApps.size.toString()), Modifier.weight(1f))
+                            StatCell("হিসাবের বাইরে", Fmt.bytes(unattributed), Modifier.weight(1f))
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            if (scopeToday) "আজকের হিসাব" else "Pack শুরুর পর থেকে",
+                            fontSize = 11.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            item {
+                Box(Modifier.padding(bottom = 12.dp)) {
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
@@ -2553,10 +2887,28 @@ private fun AppRow(
                 AppIcon(app.pkg, app.name, 42.dp)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(
-                        app.name, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis
-                    )
+                    val ctxRow = LocalContext.current
+                    val sharedCount = remember(app.uid) {
+                        Store.packagesForUid(ctxRow, app.uid).size
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            app.name, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (sharedCount > 1) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "+${Fmt.bn((sharedCount - 1).toString())} app একসঙ্গে",
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.clip(RoundedCornerShape(999.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             Icons.Filled.KeyboardArrowDown, contentDescription = null,
@@ -2636,7 +2988,15 @@ private fun AppDetailSheet(app: AppUsage, grandTotal: Long, onClose: () -> Unit)
                         app.pkg.ifEmpty { "UID ${app.uid}" },
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable {
+                            val cm = ctx.getSystemService(
+                                android.content.ClipboardManager::class.java
+                            )
+                            cm?.setPrimaryClip(
+                                android.content.ClipData.newPlainText("package", app.pkg)
+                            )
+                        }
                     )
                 }
                 Column(horizontalAlignment = Alignment.End) {
@@ -2707,10 +3067,31 @@ private fun AppDetailSheet(app: AppUsage, grandTotal: Long, onClose: () -> Unit)
                 )
                 Spacer(Modifier.height(12.dp))
             }
-            Text(
-                "VPN চললে অন্য app-এর খরচ এই app-এর নামে জমতে পারে।",
-                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            val sharedPkgs = remember(app.uid) { Store.packagesForUid(ctx, app.uid) }
+            if (sharedPkgs.size > 1) {
+                Text(
+                    "Shared UID — এরা একই UID ব্যবহার করে, খরচ আলাদা করা যায় না:",
+                    fontSize = 12.5.sp, fontWeight = FontWeight.Medium
+                )
+                sharedPkgs.forEach { pkg ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AppIcon(pkg, pkg, 28.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(pkg, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            if (remember { Store.isVpnActive(ctx) }) {
+                Text(
+                    "VPN চলমান — অন্য app-এর খরচ VPN app-এর নামে জমতে পারে।",
+                    fontSize = 12.sp, color = warnColor()
+                )
+            }
             if (app.pkg.isNotEmpty()) {
                 Spacer(Modifier.height(16.dp))
                 Button(
@@ -2895,6 +3276,38 @@ private fun PackTab(
         }
 
         item {
+            CardBox {
+                SectionTitle("Pack health", "যাচাইযোগ্য অবস্থা — ভুয়া score নয়")
+                val stale = s.collectedAtMs > 0 &&
+                    System.currentTimeMillis() - s.collectedAtMs > 6L * 3600_000L
+                listOf(
+                    "গতি বনাম বাজেট" to Plan.statusLabel(p.status),
+                    "মেয়াদ" to if (p.status == PaceStatus.EXPIRED) "মেয়াদ শেষ"
+                        else "${Fmt.bn(p.daysLeftCal.toString())} দিন বাকি",
+                    "হিসাবের সতেজতা" to if (s.collectedAtMs == 0L) "এখনো হয়নি"
+                        else timeLabel(s.collectedAtMs) + if (stale) " · পুরনো" else "",
+                    "Calibration" to if (s.adjustments.any { it.kind == "MANUAL" })
+                        "মিলানো আছে" else "মিলানো নেই",
+                    "Permission" to if (snapshot.permissionGranted) "Usage access আছে"
+                        else "Usage access নেই"
+                ).forEach { (label, value) ->
+                    Row(
+                        Modifier.fillMaxWidth().height(44.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(label, fontSize = 13.5.sp, modifier = Modifier.weight(1f))
+                        Text(
+                            value, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.clip(RoundedCornerShape(999.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+        item {
             OutlinedButton(
                 onClick = { showNewPack = true },
                 modifier = Modifier.fillMaxWidth().height(52.dp),
@@ -2908,6 +3321,10 @@ private fun PackTab(
 
         item {
             PackForm(cfg = cfg, onSave = onSave)
+        }
+        item {
+            val packSnackbar = remember { SnackbarHostState() }
+            ArchiveCard(snapshot, onSnapshot, onRefresh, packSnackbar)
         }
     }
     }
@@ -2959,6 +3376,7 @@ private fun PackForm(cfg: PackConfig, onSave: (PackConfig) -> Unit) {
     var startMs by remember(cfg) { mutableLongStateOf(cfg.startMs) }
     var expiryMs by remember(cfg) { mutableLongStateOf(cfg.expiryMs) }
     var error by remember { mutableStateOf<String?>(null) }
+    var step by remember(cfg) { mutableIntStateOf(0) }
 
     val dirty = name != cfg.packName || limit != trimNumId(cfg.limitGb) ||
         price != trimNumId(cfg.price) || warn != trimNumId(cfg.warnGb) ||
@@ -2968,7 +3386,93 @@ private fun PackForm(cfg: PackConfig, onSave: (PackConfig) -> Unit) {
         (limit.toDoubleOrNull() ?: cfg.limitGb) != cfg.limitGb
 
     CardBox {
-        SectionTitle("Pack setting", "সতর্কতার সীমা পার হলে notification আসবে")
+        SectionTitle("Pack সম্পাদনা", "ধাপ ${Fmt.bn((step + 1).toString())}/২ · সতর্কতার সীমা পার হলে notification আসবে")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            repeat(2) { i ->
+                Box(
+                    Modifier.weight(1f).height(4.dp).clip(RoundedCornerShape(2.dp))
+                        .background(
+                            if (i <= step) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceContainerHigh
+                        )
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        if (step == 1) {
+            val limitV = limit.toDoubleOrNull() ?: cfg.limitGb
+            val priceV = price.toDoubleOrNull() ?: cfg.price
+            val daysLeft = ((expiryMs - System.currentTimeMillis()) / 86400000.0)
+                .coerceAtLeast(0.0)
+            Text("নিশ্চিতকরণ — এই মানগুলো save হবে:", fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(8.dp))
+            listOf(
+                "নাম" to name, "মোট" to "${Fmt.bn(limit)} GB", "দাম" to "৳${Fmt.bn(price)}",
+                "প্রতি GB" to "৳${Fmt.num(if (limitV > 0) priceV / limitV else 0.0)}",
+                "শুরু" to dateLabel(startMs), "মেয়াদ শেষ" to dateLabel(expiryMs),
+                "সতর্কতা / জরুরি" to "${Fmt.bn(warn)} / ${Fmt.bn(danger)} GB",
+                "নিরাপদ বাজেট (আনুমানিক)" to
+                    if (daysLeft > 0) Fmt.bytes(limitV * 1e9 / daysLeft) + "/দিন" else "—"
+            ).forEach { (label, value) ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Text(label, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f))
+                    Text(value, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+            if (packChanged) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "শুরু/সীমা বদলালেও একই pack-এর হিসাব থাকবে (UUID identity) — ledger মুছবে না।",
+                    fontSize = 12.sp, color = warnColor()
+                )
+            }
+            if (error != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(error!!, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.error)
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = { step = 0 }, modifier = Modifier.weight(1f)) {
+                    Text("ফিরে যাও")
+                }
+                Button(
+                    onClick = {
+                        val limitV2 = limit.toDoubleOrNull()
+                        val priceV2 = price.toDoubleOrNull()
+                        val warnV = warn.toDoubleOrNull()
+                        val dangerV = danger.toDoubleOrNull()
+                        error = when {
+                            name.isBlank() -> "Pack-এর নাম দাও"
+                            limitV2 == null || limitV2 <= 0 -> "সীমা ০-এর বেশি হতে হবে"
+                            priceV2 == null || priceV2 < 0 -> "দাম ঠিকমতো দাও"
+                            warnV == null || dangerV == null ||
+                                warnV < 0 || warnV >= dangerV || dangerV > limitV2 ->
+                                "সতর্কতা < জরুরি ≤ সীমা হতে হবে"
+                            expiryMs <= startMs -> "মেয়াদ শেষ শুরুর পরে হতে হবে"
+                            else -> null
+                        }
+                        if (error == null) {
+                            onSave(
+                                cfg.copy(
+                                    packName = name.trim(),
+                                    limitGb = limitV2!!, warnGb = warnV!!,
+                                    dangerGb = dangerV!!, price = priceV2!!,
+                                    startMs = startMs, expiryMs = expiryMs
+                                )
+                            )
+                            step = 0
+                        }
+                    },
+                    enabled = dirty,
+                    modifier = Modifier.weight(1f).height(52.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("Save করো") }
+            }
+            return@CardBox
+        }
         Field("Pack-এর নাম", name, { name = it })
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Field("সীমা (GB)", limit, { limit = it }, Modifier.weight(1f), numeric = true)
@@ -2989,7 +3493,7 @@ private fun PackForm(cfg: PackConfig, onSave: (PackConfig) -> Unit) {
         if (packChanged) {
             Spacer(Modifier.height(10.dp))
             Text(
-                "শুরু/সীমা বদলালে নতুন pack হিসেবে হিসাব শুরু হবে, পুরনোটা archive-এ থাকবে।",
+                "শুরু/সীমা বদলালেও একই pack-এর হিসাব থাকবে — নতুন pack-এর জন্য উপরের button।",
                 fontSize = 12.sp, color = warnColor()
             )
         }
@@ -3198,6 +3702,7 @@ private fun NewPackSheet(
                         val dangerV = (limitV * 0.9)
                         onDone(
                             PackConfig(
+                                packUuid = java.util.UUID.randomUUID().toString(),
                                 packName = name.trim(),
                                 limitGb = limitV,
                                 warnGb = warnV,
@@ -3247,7 +3752,10 @@ private fun SettingsScreen(
     onRefresh: () -> Unit,
     onSnapshot: (Snapshot) -> Unit,
     snackbar: SnackbarHostState,
-    resumeTick: Int
+    resumeTick: Int,
+    onCheckUpdate: () -> Unit = {},
+    updateChecking: Boolean = false,
+    onReconcile: () -> Unit = {}
 ) {
     val ctx = LocalContext.current
     val settings = snapshot.settings
@@ -3288,13 +3796,13 @@ private fun SettingsScreen(
     ) {
         item {
             CardBox {
-                SectionTitle("থিম")
+                SectionTitle("১. চেহারা ও সংখ্যা", "থিম ও সংখ্যার ভাষা")
                 SegmentedRow(
                     options = listOf("System", "Light", "Dark"),
                     selected = settings.themeMode
                 ) { onSettings(settings.copy(themeMode = it)) }
                 Spacer(Modifier.height(16.dp))
-                SectionTitle("সংখ্যার ভাষা")
+                Text("সংখ্যার ভাষা", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 SegmentedRow(
                     options = listOf("বাংলা অঙ্ক", "English digits"),
                     selected = settings.digitLang
@@ -3310,7 +3818,7 @@ private fun SettingsScreen(
 
         item {
             CardBox {
-                SectionTitle("সতর্কতা notification")
+                SectionTitle("২. সতর্কতা")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Alert notification", fontSize = 14.sp)
@@ -3362,7 +3870,7 @@ private fun SettingsScreen(
 
         item {
             CardBox {
-                SectionTitle("হিসাবের উৎস")
+                SectionTitle("৩. হিসাবের উৎস ও calibration")
                 SegmentedRow(
                     options = listOf("Auto", "NetworkStats", "Root"),
                     selected = settings.sourceMode
@@ -3406,7 +3914,28 @@ private fun SettingsScreen(
 
         item {
             CardBox {
-                SectionTitle("Export / Import", "Uninstall-এর আগে export করে রাখো")
+                SectionTitle("৪. Background ও refresh")
+                Text(
+                    "প্রতি ৬ ঘণ্টায় নিজে update হয়, মধ্যরাতের পর গতকাল finalize হয়। " +
+                        "শেষ update: ${timeLabel(snapshot.summary.collectedAtMs)}",
+                    fontSize = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = onRefresh, modifier = Modifier.weight(1f)) {
+                        Text("এখনই update করো")
+                    }
+                    OutlinedButton(onClick = onReconcile, modifier = Modifier.weight(1f)) {
+                        Text("পুরো হিসাব যাচাই করো")
+                    }
+                }
+            }
+        }
+
+        item {
+            CardBox {
+                SectionTitle("৬. Export / Import", "Uninstall-এর আগে export করে রাখো")
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
                         onClick = {
@@ -3485,12 +4014,30 @@ private fun SettingsScreen(
                         shape = RoundedCornerShape(12.dp)
                     ) { Text("JSON import") }
                 }
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        thread {
+                            val f = PdfExport.write(ctx, snapshot)
+                            Handler(Looper.getMainLooper()).post {
+                                ctx.startActivity(
+                                    Intent.createChooser(
+                                        Store.shareIntent(ctx, f, "application/pdf"),
+                                        "PDF report share করো"
+                                    )
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("PDF report") }
             }
         }
 
         item {
             CardBox {
-                SectionTitle("Widget")
+                SectionTitle("৫. Widget")
                 OutlinedButton(
                     onClick = { requestWidgetPin(ctx, snackbar, scope) },
                     modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -3499,11 +4046,45 @@ private fun SettingsScreen(
             }
         }
 
-        item { ArchiveCard(snapshot, onSnapshot, onRefresh, snackbar) }
+        item {
+            CardBox {
+                SectionTitle("৭. Privacy ও permission")
+                Text(
+                    "হিসাব ফোনেই থাকে, কোনো server নয়। Internet শুধু GitHub update check-এ। " +
+                        "Ledger cloud backup-এ যায় না।",
+                    fontSize = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Usage access: ${if (snapshot.permissionGranted) "আছে" else "নেই"} · " +
+                        "Notification: ${if (settings.notifications) "চালু" else "বন্ধ"}",
+                    fontSize = 12.5.sp
+                )
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("আপডেট চেক করুন", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            "বর্তমান v${Fmt.bn(Update.installedVersionName(ctx))} (${Fmt.bn(Update.installedVersionCode(ctx).toString())})" +
+                                if (Update.lastCheckMs(ctx) > 0)
+                                    " · শেষ check ${timeLabel(Update.lastCheckMs(ctx))}" else "",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Button(onClick = onCheckUpdate, enabled = !updateChecking) {
+                        Text(if (updateChecking) "Check হচ্ছে…" else "Check")
+                    }
+                }
+            }
+        }
 
         item {
             CardBox {
-                SectionTitle("Reset")
+                SectionTitle("৮. Reset (danger zone)")
                 OutlinedButton(
                     onClick = { confirmReset = 1 },
                     modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -3527,19 +4108,6 @@ private fun SettingsScreen(
             }
         }
 
-        item {
-            CardBox {
-                SectionTitle("সম্পর্কে")
-                Text(
-                    "Prime Data Tracker সংস্করণ ${Fmt.bn("3.1.0")}\n" +
-                        "সব হিসাব ফোনেই থাকে, বাইরে যায় না। দিনের হিসাব নিজের ledger-এ জমে — " +
-                        "Android history থেকে data সরলেও মোট কমে না।\n" +
-                        "হিসাবের উৎস: NetworkStatsManager (usage access) অথবা root netstats dump।",
-                    fontSize = 12.5.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
     }
 
     if (confirmReset != 0) {
@@ -3626,17 +4194,28 @@ private fun SettingsScreen(
                 TextButton(onClick = {
                     importPreview = null
                     thread {
-                        if (data.cfg.packId == snapshot.cfg.packId) {
-                            val current = Store.currentLedger(ctx)
-                            LedgerFiles.save(
-                                ctx, Export.mergeImport(current, data.ledger)
-                            )
-                        } else {
-                            LedgerFiles.save(ctx, data.ledger)
+                        // UUID মিললে merge; schema3 legacy mapping দিয়ে মিল খোঁজা;
+                        // অন্য pack হলেও existing archive-এর সঙ্গে merge (overwrite নয়)
+                        val mappedUuid = if (data.cfg.packUuid.isEmpty())
+                            Store.uuidForLegacy(ctx, data.cfg.legacyPackId) else null
+                        val targetId = when {
+                            data.cfg.packId == snapshot.cfg.packId -> snapshot.cfg.packId
+                            mappedUuid == snapshot.cfg.packId -> snapshot.cfg.packId
+                            data.cfg.packUuid.isNotEmpty() -> data.cfg.packUuid
+                            mappedUuid != null -> mappedUuid
+                            else -> java.util.UUID.randomUUID().toString()
                         }
+                        if (data.cfg.packUuid.isEmpty()) {
+                            Store.rememberLegacyMapping(ctx, data.cfg.legacyPackId, targetId)
+                        }
+                        val imported = data.ledger.copy(packId = targetId)
+                        val existing = LedgerFiles.load(ctx, targetId)
+                        val mergedLedger = if (existing != null)
+                            Export.mergeImport(existing, imported) else imported
+                        LedgerFiles.save(ctx, mergedLedger)
                         Handler(Looper.getMainLooper()).post {
                             scope.launch { snackbar.showSnackbar("Import হয়ে গেছে") }
-                            onRefresh()
+                            onReconcile()
                         }
                     }
                 }) { Text("Merge করো") }

@@ -336,3 +336,39 @@ object Alerts {
         return out.sortedByDescending { it.priority }
     }
 }
+
+/** V4 P4: anomaly — baseline (পূর্ণ দিনের median) থাকলেই, নইলে null (fake নয়) */
+data class Anomaly(val date: LocalDate, val bytes: Long, val baselineMedian: Double, val ratio: Double)
+
+object V4Insights {
+    fun anomalies(s: Summary): List<Anomaly> {
+        val complete = s.perDay.filter { it.complete && it.hasData && it.coverage >= 0.5 }
+        if (complete.size < 5) return emptyList()
+        val sorted = complete.map { it.mobile }.sorted()
+        val median = if (sorted.size % 2 == 1) sorted[sorted.size / 2].toDouble()
+            else (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) / 2.0
+        if (median <= 0) return emptyList()
+        return complete.filter { it.mobile > median * 2.5 && it.mobile - median > 200_000_000L }
+            .map { Anomaly(it.date, it.mobile, median, it.mobile / median) }
+    }
+
+    /** Forecast confidence-এর ভিত্তি এক লাইনে — সংখ্যা লুকানো নয় */
+    fun forecastBasis(s: Summary, p: PlanResult): String? {
+        if (p.rateProj == null || s.completeDays < 1) return null
+        return "শেষ ${Fmt.bn(s.completeDays.toString())} পূর্ণ দিনের গড় ${Fmt.bytes(p.rateProj)}/দিন ধরে · আস্থা ${p.confidence}"
+    }
+
+    fun insightLines(cfg: PackConfig, s: Summary, p: PlanResult): List<String> {
+        val out = mutableListOf<String>()
+        out += Plan.insightText(cfg, s, p)
+        forecastBasis(s, p)?.let { out += it }
+        anomalies(s).lastOrNull()?.let {
+            out += "${Fmt.bn(it.date.dayOfMonth.toString())} তারিখে খরচ ছিল ${Fmt.bytes(it.bytes)} — স্বাভাবিক দিনের প্রায় ${Fmt.num(it.ratio, 1)} গুণ।"
+        }
+        val top = s.appsTodayMobile.firstOrNull()
+        if (top != null && s.todayMobile > 0 && top.total > s.todayMobile * 0.4) {
+            out += "আজকের খরচের বড় অংশ ${top.name} (${Fmt.bytes(top.total)})।"
+        }
+        return out
+    }
+}

@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- V4 privacy: ledger (app-usage ইতিহাস) cloud backup-এ যাবে না;
+     device transfer-এ যাবে (নতুন ফোনে হিসাব বাঁচাতে)। -->
 <data-extraction-rules>
     <cloud-backup>
-        <include domain="file" path="." />
-        <include domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <include domain="sharedpref" path="prime_data_tracker.xml" />
     </cloud-backup>
     <device-transfer>
         <include domain="file" path="." />
