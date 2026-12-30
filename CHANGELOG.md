@@ -1,4 +1,8 @@
 # Changelog
+## 1.0.0 (final public, versionCode 6) — 2026-12-31
+- App Update System: dual-source updater — Prime Web (primemonir.netlify.app/api/app-updates) প্রথমে, GitHub prime-downloads mirror দ্বিতীয়, GitHub release শেষ fallback; announcement (একবার), maintenance lock, force/min-supported update, rollout; manual check-এ নতুন না থাকলে "App Already Up To Date — Latest Version"।
+- Header-এ refresh button নেই — হিসাব update শুধু pull-to-refresh-এ (Prime-এর সিদ্ধান্ত)।
+- R8 full-mode minify + resource shrink, master keystore signed; পুরনো 1.0.0 (code 5)-এর ওপরে সরাসরি update install হবে, হিসাব থাকবে।
 ## 1.0.0 (public, versionCode 5) — 2026-12-28
 - V4 engine: query failure ≠ zero (Result status, FAILED দিন complete নয়, partial retry), CollectMode CACHED/REFRESH/RECONCILE, data quality persist, Double raw-bits prefs, import schema/range validation + today snapshot merge, ledger SHA-256 checksum + .bak recovery, cloud backup থেকে ledger বাদ, Pack UUID migration (legacy compatible)।
 - Design: V4 tokens light/dark, 60dp header logo+refresh, drawer control center, hero ring 204dp, Days ৭/১৪/৩০ + budget dashed + missing=gap, Apps summary/shared UID/VPN note, Pack health + 2-step form, Settings ৮ বিভাগ + Diagnostics Center, Liquid Glass pill nav, reduced motion।

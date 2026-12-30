@@ -14,13 +14,21 @@ import java.security.MessageDigest
 import org.json.JSONObject
 
 /**
- * V4 auto-update (V4-UPDATE.md): GitHub latest release, দিনে ১বার
- * fail-silent check, metadata versionCode-ই authoritative, download-এর
- * পর size+SHA-256+package/version/signer যাচাই ছাড়া installer নয়।
- * App-এ কোনো token নেই — public repo, unauthenticated read।
+ * App Update System (2026-12-31): dual-source — ১) Prime Web
+ * /api/app-updates?app=prime-data-tracker ২) GitHub prime-downloads
+ * mirror config ৩) GitHub latest release। দিনে ১বার fail-silent auto
+ * check; manual-এ নতুন না থাকলে হুবহু UP_TO_DATE_MESSAGE।
+ * Download-এর পর size+SHA-256+package/version/signer যাচাই ছাড়া
+ * installer নয়। App-এ কোনো token নেই।
  */
 object Update {
     const val REPO = "primemonir/Prime-Data-Tracker"
+    const val APP_ID = "prime-data-tracker"
+    const val UP_TO_DATE_MESSAGE = "App Already Up To Date — Latest Version"
+    private const val PRIME_WEB_CONFIG =
+        "https://primemonir.netlify.app/api/app-updates?app=prime-data-tracker"
+    private const val GITHUB_CONFIG =
+        "https://raw.githubusercontent.com/primemonir/prime-downloads/main/app-updates/prime-data-tracker.json"
     const val PACKAGE = "com.primemonir.datatracker"
     /** Master cert SHA-256 (apksigner/keytool দিয়ে যাচাই করে pin, 2026-12-28) */
     const val PINNED_SIGNER_SHA256 =
@@ -37,12 +45,17 @@ object Update {
         val assetName: String,
         val assetSize: Long,
         val downloadUrl: String,
-        val tag: String
+        val tag: String,
+        val forceUpdate: Boolean = false
     )
 
     sealed class CheckResult {
         data class Available(val info: ReleaseInfo) : CheckResult()
         object UpToDate : CheckResult()
+        data class Notice(
+            val title: String, val body: String, val url: String,
+            val maintenance: Boolean
+        ) : CheckResult()
         data class Failed(val message: String) : CheckResult()
     }
 
@@ -76,6 +89,19 @@ object Update {
             .apply()
     }
 
+    /** Announcement একই লেখা একবারই (maintenance সবসময়) */
+    fun shouldShowNotice(ctx: Context, n: CheckResult.Notice): Boolean {
+        if (n.maintenance) return true
+        val key = (n.title + "|" + n.body).hashCode().toString()
+        return prefs(ctx).getString("update_notice_seen", "") != key
+    }
+
+    fun markNoticeSeen(ctx: Context, n: CheckResult.Notice) {
+        if (n.maintenance) return
+        val key = (n.title + "|" + n.body).hashCode().toString()
+        prefs(ctx).edit().putString("update_notice_seen", key).apply()
+    }
+
     fun lastCheckMs(ctx: Context): Long = prefs(ctx).getLong("update_last_attempt", 0L)
 
     /** Pure parse — JVM test-এ চলে। Metadata না মিললে null (অনুমান নয়)। */
@@ -98,7 +124,7 @@ object Update {
             val assetName = a.optString("name", "")
             if (!assetName.endsWith(".apk")) continue
             apkCount++
-            if (!assetName.startsWith("Prime-Data-Tracker-v")) continue
+            if (!assetName.startsWith("Prime-Data-Tracker") && !assetName.startsWith("PrimeDataTracker")) continue
             if (a.optString("state") != "uploaded") continue
             val size = a.optLong("size", 0L)
             if (size <= 0 || size > 100_000_000L) continue
@@ -115,11 +141,151 @@ object Update {
         return if (apkCount == 1) found else null
     }
 
+
+    private fun rolloutBucket(installId: String): Int {
+        var hash = 0
+        val key = "$PACKAGE:$installId"
+        for (c in key) hash = hash * 31 + c.code
+        return (hash and Int.MAX_VALUE) % 100
+    }
+
+    private fun active(until: String, nowMs: Long): Boolean {
+        if (until.isEmpty()) return true
+        val t = try {
+            java.time.Instant.parse(until).toEpochMilli()
+        } catch (_: Exception) { return false }
+        return t > nowMs
+    }
+
+    private fun noticeOf(block: JSONObject?, maintenance: Boolean, nowMs: Long): CheckResult.Notice? {
+        if (block == null || !block.optBoolean("enabled")) return null
+        val until = if (maintenance) block.optString("until", "")
+            else block.optString("expiresAt", "")
+        if (!active(until, nowMs)) return null
+        val title = block.optString("title", "").trim()
+        val body = (if (maintenance) block.optString("message", "")
+            else block.optString("body", "")).trim()
+        if (title.isEmpty() && body.isEmpty() && !maintenance) return null
+        val url = if (maintenance) block.optString("buttonUrl", "")
+            else block.optString("url", "")
+        return CheckResult.Notice(
+            title.ifEmpty { if (maintenance) "Under maintenance" else "Prime Data Tracker" },
+            body.ifEmpty { "Please try again later." },
+            if (url.startsWith("https://")) url else "",
+            maintenance
+        )
+    }
+
+    /**
+     * Prime Web / GitHub mirror config parse (schemaVersion 1)।
+     * null = config ব্যবহারযোগ্য নয়, পরের source-এ যাও।
+     * Pure — JVM test-এ চলে (installId/now বাইরে থেকে)।
+     */
+    fun parseConfig(
+        json: String, installedCode: Long,
+        installId: String = "test", nowMs: Long = System.currentTimeMillis()
+    ): CheckResult? {
+        val root = try { JSONObject(json) } catch (_: Exception) { return null }
+        if (root.optInt("schemaVersion", -1) != 1) return null
+        val global = root.optJSONObject("global")
+        val app = root.optJSONObject("app")
+            ?: root.optJSONArray("apps")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                    .firstOrNull { it.optString("id") == APP_ID }
+            }
+        // App entry নেই = এই config আমাদের চেনে না; global maintenance
+        // থাকলে সেটাই, নইলে পরের source (mirror-এ entry থাকতে পারে)।
+        if (app == null || app.optString("packageName") != PACKAGE) {
+            return noticeOf(global?.optJSONObject("maintenance"), true, nowMs)
+        }
+        noticeOf(global?.optJSONObject("maintenance"), true, nowMs)?.let { return it }
+        noticeOf(app.optJSONObject("maintenance"), true, nowMs)?.let { return it }
+        val signer = app.optString("signerSha256", "").lowercase()
+        if (signer.isNotEmpty() && signer != PINNED_SIGNER_SHA256) return null
+        val code = app.optInt("latestVersionCode", -1)
+        val name = app.optString("latestVersionName", "")
+        val sha = app.optString("sha256", "").lowercase()
+        val size = app.optLong("sizeBytes", 0L)
+        val url = app.optString("updateUrl", "")
+            .ifEmpty { app.optString("fallbackUrl", "") }
+        val minSupported = app.optInt("minSupportedVersionCode", 0)
+        val force = app.optBoolean("forceUpdate") ||
+            (minSupported > 0 && installedCode < minSupported)
+        if (code > installedCode) {
+            val rollout = app.optInt("rolloutPercent", 100)
+            if (!force && rolloutBucket(installId) >= rollout) {
+                // এই install এখনো rollout-এ নেই
+            } else {
+                val uri = try { Uri.parse(url) } catch (_: Exception) { null }
+                val host = uri?.host ?: ""
+                val hostOk = host == "github.com" ||
+                    host.endsWith(".githubusercontent.com") ||
+                    host == "primemonir.netlify.app" ||
+                    host == "prime-web.netlify.app"
+                if (uri?.scheme != "https" || !hostOk) return null
+                if (!Regex("[0-9a-f]{64}").matches(sha)) return null
+                if (size <= 0 || size > 100_000_000L) return null
+                if (name.isEmpty()) return null
+                val notes = app.optJSONArray("changelog")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotEmpty() } }
+                        .joinToString("\n")
+                } ?: app.optString("changelog", "")
+                val asset = url.substringBefore('?').substringAfterLast('/')
+                    .takeIf { it.endsWith(".apk") } ?: "PrimeDataTracker.apk"
+                return CheckResult.Available(
+                    ReleaseInfo(code, name, sha, notes, asset, size, url,
+                        "v$name", forceUpdate = force)
+                )
+            }
+        }
+        noticeOf(app.optJSONObject("announcement"), false, nowMs)?.let { return it }
+        noticeOf(global?.optJSONObject("announcement"), false, nowMs)?.let { return it }
+        return CheckResult.UpToDate
+    }
+
+    private fun installId(ctx: Context): String {
+        val p = prefs(ctx)
+        var id = p.getString("update_install_id", null)
+        if (id.isNullOrEmpty()) {
+            id = java.util.UUID.randomUUID().toString()
+            p.edit().putString("update_install_id", id).apply()
+        }
+        return id
+    }
+
+    /** Config source fetch; ব্যর্থ হলে null (পরের source)। */
+    private fun fetchConfig(ctx: Context, url: String, nowMs: Long): CheckResult? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent",
+                    "PrimeDataTracker/${installedVersionName(ctx)} (Android)")
+            }
+            if (conn.responseCode != 200) return null
+            val bytes = conn.inputStream.use { it.readBytes() }
+            if (bytes.size > 256 * 1024) return null
+            parseConfig(String(bytes, Charsets.UTF_8),
+                installedVersionCode(ctx), installId(ctx), nowMs)
+        } catch (_: Exception) { null } finally { conn?.disconnect() }
+    }
+
     /** Background thread থেকে ডাকো। Auto-তে caller fail-silent রাখবে। */
     fun check(ctx: Context, manual: Boolean): CheckResult {
         val now = System.currentTimeMillis()
         if (!manual && !shouldAutoCheck(ctx, now)) return CheckResult.UpToDate
         prefs(ctx).edit().putLong("update_last_attempt", now).apply()
+        // ১) Prime Web, ২) GitHub mirror — যেটা আগে ঠিকমতো উত্তর দেয়
+        for (url in listOf(PRIME_WEB_CONFIG, GITHUB_CONFIG)) {
+            val r = fetchConfig(ctx, url, now) ?: continue
+            if (r is CheckResult.Available && !manual &&
+                !r.info.forceUpdate && isSnoozed(ctx, r.info.versionCode, now)
+            ) return CheckResult.UpToDate
+            return r
+        }
+        // ৩) GitHub latest release (শেষ fallback)
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL("https://api.github.com/repos/$REPO/releases/latest")
@@ -200,7 +366,9 @@ object Update {
                     val uri = Uri.parse(loc)
                     val host = uri.host ?: ""
                     if (uri.scheme != "https" ||
-                        !(host == "github.com" || host.endsWith(".githubusercontent.com"))
+                        !(host == "github.com" || host.endsWith(".githubusercontent.com") ||
+                            host == "primemonir.netlify.app" ||
+                            host == "prime-web.netlify.app")
                     ) return fail(part, "Download-এর ঠিকানা যাচাই হয়নি")
                     url = loc
                     continue

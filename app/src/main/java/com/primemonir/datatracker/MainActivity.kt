@@ -250,6 +250,7 @@ private fun AppRoot() {
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
     var showAbout by rememberSaveable { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<Update.ReleaseInfo?>(null) }
+    var updateNotice by remember { mutableStateOf<Update.CheckResult.Notice?>(null) }
     var updateChecking by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     var pendingInstall by remember { mutableStateOf<java.io.File?>(null) }
@@ -333,11 +334,18 @@ private fun AppRoot() {
                 updateChecking = false
                 when (result) {
                     is Update.CheckResult.Available -> updateInfo = result.info
+                    is Update.CheckResult.Notice ->
+                        if (result.maintenance || manual ||
+                            Update.shouldShowNotice(ctx, result)
+                        ) {
+                            Update.markNoticeSeen(ctx, result)
+                            updateNotice = result
+                        }
                     is Update.CheckResult.Failed ->
                         if (manual) scope.launch { snackbar.showSnackbar(result.message) }
                     Update.CheckResult.UpToDate ->
                         if (manual) scope.launch {
-                            snackbar.showSnackbar("আপনি সর্বশেষ version-এ আছেন")
+                            snackbar.showSnackbar(Update.UP_TO_DATE_MESSAGE)
                         }
                 }
             }
@@ -651,8 +659,10 @@ private fun AppRoot() {
             updateInfo?.let { info ->
                 AlertDialog(
                     onDismissRequest = {
-                        Update.snooze(ctx, info.versionCode, System.currentTimeMillis())
-                        updateInfo = null
+                        if (!info.forceUpdate) {
+                            Update.snooze(ctx, info.versionCode, System.currentTimeMillis())
+                            updateInfo = null
+                        }
                     },
                     title = { Text("নতুন আপডেট আছে — v${Fmt.bn(info.versionName)}") },
                     text = {
@@ -678,10 +688,39 @@ private fun AppRoot() {
                         }
                     },
                     dismissButton = {
-                        TextButton(onClick = {
-                            Update.snooze(ctx, info.versionCode, System.currentTimeMillis())
-                            updateInfo = null
-                        }) { Text("পরে") }
+                        if (!info.forceUpdate) {
+                            TextButton(onClick = {
+                                Update.snooze(ctx, info.versionCode, System.currentTimeMillis())
+                                updateInfo = null
+                            }) { Text("পরে") }
+                        }
+                    }
+                )
+            }
+            updateNotice?.let { notice ->
+                AlertDialog(
+                    onDismissRequest = { if (!notice.maintenance) updateNotice = null },
+                    title = { Text(notice.title) },
+                    text = { Text(notice.body, fontSize = 13.5.sp) },
+                    confirmButton = {
+                        if (notice.url.isNotEmpty()) {
+                            Button(onClick = {
+                                try {
+                                    ctx.startActivity(
+                                        android.content.Intent(
+                                            android.content.Intent.ACTION_VIEW,
+                                            android.net.Uri.parse(notice.url)
+                                        )
+                                    )
+                                } catch (_: Exception) { }
+                                if (!notice.maintenance) updateNotice = null
+                            }) { Text("খুলুন") }
+                        }
+                    },
+                    dismissButton = {
+                        if (!notice.maintenance) {
+                            TextButton(onClick = { updateNotice = null }) { Text("ঠিক আছে") }
+                        }
                     }
                 )
             }
@@ -855,7 +894,7 @@ private fun GlassTabItem(
     }
 }
 
-/** V4 header 60dp: menu/back · logo 40dp · title · refresh (spinner একই box-এ) */
+/** Header 60dp: menu/back · logo 40dp · title (refresh button নেই — pull-to-refresh only) */
 @Composable
 private fun TopBar(
     snapshot: Snapshot?,
@@ -924,15 +963,14 @@ private fun TopBar(
                     }
                 }
             }
-            if (!showSettings) {
-                IconButton(onClick = onRefresh, modifier = Modifier.size(48.dp)) {
-                    if (loading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp), strokeWidth = 2.dp
-                        )
-                    } else {
-                        Icon(Icons.Filled.Refresh, contentDescription = "হিসাব update করো")
-                    }
+            // Header-এ refresh button নেই (Prime-এর সরাসরি order):
+            // হিসাব update শুধু pull-to-refresh-এ। Loading spinner শুধু
+            // অবস্থা দেখায়, button নয়।
+            if (!showSettings && loading) {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp), strokeWidth = 2.dp
+                    )
                 }
             }
         }
@@ -1073,7 +1111,7 @@ private fun AppDrawer(
             )
             Spacer(Modifier.height(16.dp))
             Text(
-                "সব হিসাব ফোনেই থাকে — internet শুধু update check-এ।",
+                "সব হিসাব ফোনেই থাকে — internet শুধু update check-এ (Prime Web → GitHub)।",
                 fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
             )
@@ -4050,7 +4088,7 @@ private fun SettingsScreen(
             CardBox {
                 SectionTitle("৭. Privacy ও permission")
                 Text(
-                    "হিসাব ফোনেই থাকে, কোনো server নয়। Internet শুধু GitHub update check-এ। " +
+                    "হিসাব ফোনেই থাকে, কোনো server নয়। Internet শুধু update check-এ (Prime Web, তারপর GitHub)। " +
                         "Ledger cloud backup-এ যায় না।",
                     fontSize = 12.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -12,5 +12,5 @@ Android data-pack tracker by **Prime Monir** (Technology Builder) — কত ব
   update check. Ledger is excluded from cloud backup.
 
 Version 1.0.0 (versionCode 5), package `com.primemonir.datatracker`, MIT.
-Developer: https://prime-web.netlify.app · https://youtube.com/@pm-tech01 ·
+Developer: https://primemonir.netlify.app · https://youtube.com/@pm-tech01 ·
 https://t.me/Primemonir
